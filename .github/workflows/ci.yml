@@ -36,8 +36,9 @@ jobs:
           workspaces: src-tauri
       - name: Create stub libmpv-2.dll for tauri-build resource validation
         run: |
-          New-Item -ItemType Directory -Force vendor\mpv | Out-Null
+          New-Item -ItemType Directory -Force vendor\mpv, target\release | Out-Null
           [System.IO.File]::WriteAllBytes("vendor\mpv\libmpv-2.dll", @())
+          [System.IO.File]::WriteAllBytes("target\release\WebView2Loader.dll", @())
       - name: Create empty frontend dist for tauri::generate_context!
         run: New-Item -ItemType Directory -Force ..\dist | Out-Null
       - run: cargo check
