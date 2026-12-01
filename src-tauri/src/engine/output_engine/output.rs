@@ -68,6 +68,8 @@ pub(crate) struct Output {
     pub(super) text_overlay_active: AtomicBool,
     /// The on-output timer (`osd-msg1`) shows text.
     pub(super) timer_osd_active: AtomicBool,
+    /// Last text written to `osd-msg1`, used to suppress redundant 30 Hz mpv property writes.
+    pub(super) last_timer_text: Mutex<String>,
     /// A test pattern occupies the overlay context.
     pub(super) test_pattern_active: AtomicBool,
     /// The overlay context has the transparent lavfi dummy loaded — mpv needs a
@@ -110,6 +112,7 @@ impl Output {
             height: AtomicU32::new(1080),
             text_overlay_active: AtomicBool::new(false),
             timer_osd_active: AtomicBool::new(false),
+            last_timer_text: Mutex::new(String::new()),
             test_pattern_active: AtomicBool::new(false),
             overlay_has_dummy: AtomicBool::new(false),
             warp: Mutex::new(None),

@@ -1,9 +1,9 @@
 // Zustand store: workspace data, cue list, selection, and playhead.
 
 import { create } from "zustand";
-import type { CueId, CueListSummary, CueSummary, CueValidation, DisplayPreferences, GeneralPreferences, HealthAlert, VideoOutputInfo, WorkspaceInfo } from "../lib/types";
+import type { CueId, CueListSummary, CueSummary, CueValidation, DisplayPreferences, GeneralPreferences, HealthAlert, OutputPatch, VideoOutputInfo, WorkspaceInfo } from "../lib/types";
 import { DEFAULT_DISPLAY_PREFS, DEFAULT_GENERAL_PREFS } from "../lib/types";
-import { checkWorkspace, getAllCues, getCueLists, getHealthAlerts, getPlayhead, getPreferences, getWorkspaceInfo, listVideoOutputs } from "../lib/commands";
+import { checkWorkspace, getAllCues, getCueLists, getHealthAlerts, getOutputPatchTable, getPlayhead, getPreferences, getWorkspaceInfo, listVideoOutputs } from "../lib/commands";
 
 interface WorkspaceState {
   cues: CueSummary[];
@@ -24,12 +24,19 @@ interface WorkspaceState {
   healthAlerts: HealthAlert[];
   /** Video outputs of the show: the main output first, then the extras. */
   videoOutputs: VideoOutputInfo[];
+  /** Audio Output Patches configured in the workspace. */
+  outputPatches: OutputPatch[];
+  /** Workspace default Output Patch ID (null when none is set). */
+  defaultOutputPatchId: string | null;
+  /** Incremented whenever cues are refreshed so an open Inspector re-syncs cleanly. */
+  cueDataRevision: number;
 
   // Actions
   refreshCues: () => Promise<void>;
   refreshValidation: () => Promise<void>;
   refreshHealth: () => Promise<void>;
   refreshVideoOutputs: () => Promise<void>;
+  refreshOutputPatches: () => Promise<void>;
   refreshCueLists: () => Promise<void>;
   setCueLists: (lists: CueListSummary[], activeId: string) => void;
   refreshWorkspaceInfo: () => Promise<void>;
@@ -55,6 +62,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, _get) => ({
   brokenCueIds: new Set<CueId>(),
   healthAlerts: [],
   videoOutputs: [],
+  outputPatches: [],
+  defaultOutputPatchId: null,
+  cueDataRevision: 0,
   generalPrefs: DEFAULT_GENERAL_PREFS,
   displayPrefs: { ...DEFAULT_DISPLAY_PREFS, output_screen: null, show_output_timer: false, timer_floating: false, timer_count_down: false, timer_font: "DSEG7 Classic", timer_font_size: 120, timer_position: "center" as const, timer_show_ms: false, timer_margin: 50, theme: "system" as const },
 
@@ -62,7 +72,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, _get) => ({
     try {
       const cues = await getAllCues();
       const playheadCueId = await getPlayhead();
-      set({ cues, playheadCueId });
+      const validIds = new Set<CueId>();
+      const collectIds = (list: CueSummary[]) => {
+        for (const c of list) {
+          validIds.add(c.id);
+          const children = (c as CueSummary & { children?: CueSummary[] }).children;
+          if (Array.isArray(children)) collectIds(children);
+        }
+      };
+      collectIds(cues);
+      set((prev) => {
+        const nextSelectedIds = prev.selectedCueIds.filter((id) => validIds.has(id));
+        const nextSelectedId =
+          prev.selectedCueId && validIds.has(prev.selectedCueId)
+            ? prev.selectedCueId
+            : (nextSelectedIds[0] ?? null);
+        return {
+          cues,
+          playheadCueId,
+          cueDataRevision: prev.cueDataRevision + 1,
+          selectedCueIds: nextSelectedIds,
+          selectedCueId: nextSelectedId,
+        };
+      });
     } catch (e) {
       console.error("Failed to refresh cues:", e);
     }
@@ -90,6 +122,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, _get) => ({
     }
   },
 
+  refreshOutputPatches: async () => {
+    try {
+      const table = await getOutputPatchTable();
+      set({
+        outputPatches: table.patches,
+        defaultOutputPatchId: table.default_patch_id,
+      });
+    } catch (e) {
+      console.error("Failed to fetch output patches:", e);
+    }
+  },
+
   refreshHealth: async () => {
     try {
       set({ healthAlerts: await getHealthAlerts() });
@@ -113,7 +157,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, _get) => ({
     }
   },
 
-  setCueLists: (lists, activeId) => set({ cueLists: lists, activeCueListId: activeId }),
+  setCueLists: (lists, activeId) =>
+    set((prev) => ({
+      cueLists: lists,
+      activeCueListId: activeId,
+      ...(activeId !== prev.activeCueListId
+        ? { selectedCueId: null, selectedCueIds: [] }
+        : {}),
+    })),
 
   refreshWorkspaceInfo: async () => {
     try {

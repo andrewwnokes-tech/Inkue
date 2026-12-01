@@ -127,9 +127,9 @@ pub enum ContinueMode {
     AutoFollow,
 }
 
-/// Color label displayed on a cue row in the Cue List, matching QLab's palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+/// Color label displayed on a cue row in the Cue List, matching QLab's palette
+/// or an arbitrary `#rrggbb` hex colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CueColor {
     #[default]
     None,
@@ -143,6 +143,108 @@ pub enum CueColor {
     Pink,
     White,
     Black,
+    Custom(u8, u8, u8),
+}
+
+impl Serialize for CueColor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match *self {
+            CueColor::None => serializer.serialize_str("none"),
+            CueColor::Red => serializer.serialize_str("red"),
+            CueColor::Orange => serializer.serialize_str("orange"),
+            CueColor::Yellow => serializer.serialize_str("yellow"),
+            CueColor::Green => serializer.serialize_str("green"),
+            CueColor::Cyan => serializer.serialize_str("cyan"),
+            CueColor::Blue => serializer.serialize_str("blue"),
+            CueColor::Purple => serializer.serialize_str("purple"),
+            CueColor::Pink => serializer.serialize_str("pink"),
+            CueColor::White => serializer.serialize_str("white"),
+            CueColor::Black => serializer.serialize_str("black"),
+            CueColor::Custom(r, g, b) => {
+                serializer.serialize_str(&format!("#{r:02x}{g:02x}{b:02x}"))
+            }
+        }
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_cue_color(hex: &str) -> Option<CueColor> {
+    let bytes = hex.as_bytes();
+    match bytes.len() {
+        3 => {
+            let r = hex_nibble(bytes[0])?;
+            let g = hex_nibble(bytes[1])?;
+            let b = hex_nibble(bytes[2])?;
+            Some(CueColor::Custom((r << 4) | r, (g << 4) | g, (b << 4) | b))
+        }
+        6 => {
+            let r = (hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?;
+            let g = (hex_nibble(bytes[2])? << 4) | hex_nibble(bytes[3])?;
+            let b = (hex_nibble(bytes[4])? << 4) | hex_nibble(bytes[5])?;
+            Some(CueColor::Custom(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+impl<'de> Deserialize<'de> for CueColor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CueColorVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CueColorVisitor {
+            type Value = CueColor;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a named cue color or #RGB/#RRGGBB hex string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if let Some(hex) = value.strip_prefix('#') {
+                    return parse_hex_cue_color(hex).ok_or_else(|| {
+                        E::custom(format!(
+                            "invalid hex cue color {value:?}: expected #RGB or #RRGGBB"
+                        ))
+                    });
+                }
+
+                match value.to_ascii_lowercase().as_str() {
+                    "none" => Ok(CueColor::None),
+                    "red" => Ok(CueColor::Red),
+                    "orange" => Ok(CueColor::Orange),
+                    "yellow" => Ok(CueColor::Yellow),
+                    "green" => Ok(CueColor::Green),
+                    "cyan" => Ok(CueColor::Cyan),
+                    "blue" => Ok(CueColor::Blue),
+                    "purple" => Ok(CueColor::Purple),
+                    "pink" => Ok(CueColor::Pink),
+                    "white" => Ok(CueColor::White),
+                    "black" => Ok(CueColor::Black),
+                    _ => Err(E::custom(format!(
+                        "invalid cue color {value:?}: expected a named color or #RGB/#RRGGBB"
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(CueColorVisitor)
+    }
 }
 
 /// Play count meaning "loop this slice forever" (a *vamp*).
@@ -517,5 +619,84 @@ mod tests {
         // Exponential must be strictly between 0 and 0.5 at t=0.5 (slower start)
         let exp_mid = FadeCurve::Exponential.apply(0.5);
         assert!(exp_mid > 0.0 && exp_mid < 0.5, "Exponential midpoint {exp_mid}");
+    }
+
+    #[test]
+    fn cue_color_named_roundtrips() {
+        let cases = [
+            (CueColor::None, "\"none\""),
+            (CueColor::Red, "\"red\""),
+            (CueColor::Orange, "\"orange\""),
+            (CueColor::Yellow, "\"yellow\""),
+            (CueColor::Green, "\"green\""),
+            (CueColor::Cyan, "\"cyan\""),
+            (CueColor::Blue, "\"blue\""),
+            (CueColor::Purple, "\"purple\""),
+            (CueColor::Pink, "\"pink\""),
+            (CueColor::White, "\"white\""),
+            (CueColor::Black, "\"black\""),
+        ];
+
+        for (color, expected_json) in cases {
+            let json = serde_json::to_string(&color).unwrap();
+            assert_eq!(json, expected_json);
+            let decoded: CueColor = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, color);
+
+            let upper_json = json.to_ascii_uppercase();
+            let decoded_upper: CueColor = serde_json::from_str(&upper_json).unwrap();
+            assert_eq!(decoded_upper, color);
+        }
+
+        assert_eq!(
+            serde_json::from_str::<CueColor>("\"BlUe\"").unwrap(),
+            CueColor::Blue
+        );
+    }
+
+    #[test]
+    fn cue_color_custom_hex_roundtrips() {
+        let color = CueColor::Custom(0x1a, 0x2b, 0x3c);
+        let json = serde_json::to_string(&color).unwrap();
+        assert_eq!(json, "\"#1a2b3c\"");
+        assert_eq!(serde_json::from_str::<CueColor>(&json).unwrap(), color);
+
+        // Uppercase #RRGGBB deserializes and re-serializes lowercase
+        let upper: CueColor = serde_json::from_str("\"#FF8000\"").unwrap();
+        assert_eq!(upper, CueColor::Custom(255, 128, 0));
+        assert_eq!(serde_json::to_string(&upper).unwrap(), "\"#ff8000\"");
+
+        // Short #rgb and #RGB expand each nibble x -> xx
+        let short_lower: CueColor = serde_json::from_str("\"#f0a\"").unwrap();
+        assert_eq!(short_lower, CueColor::Custom(0xff, 0x00, 0xaa));
+        assert_eq!(serde_json::to_string(&short_lower).unwrap(), "\"#ff00aa\"");
+
+        let short_upper: CueColor = serde_json::from_str("\"#ABC\"").unwrap();
+        assert_eq!(short_upper, CueColor::Custom(0xaa, 0xbb, 0xcc));
+        assert_eq!(serde_json::to_string(&short_upper).unwrap(), "\"#aabbcc\"");
+    }
+
+    #[test]
+    fn cue_color_rejects_invalid_strings() {
+        for bad in [
+            "\"\"",
+            "\"magenta\"",
+            "\"123456\"",
+            "\"#\"",
+            "\"#12\"",
+            "\"#1234\"",
+            "\"#12345\"",
+            "\"#1234567\"",
+            "\"#gggggg\"",
+            "\"#+f00\"",
+            "\"#12g\"",
+            "\"#ééé\"",
+        ] {
+            let err = serde_json::from_str::<CueColor>(bad).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "expected clear serde error for {bad}"
+            );
+        }
     }
 }

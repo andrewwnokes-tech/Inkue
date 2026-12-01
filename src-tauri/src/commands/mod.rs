@@ -63,6 +63,7 @@ pub mod health_cmds;
 pub mod input_cmds;
 pub mod light_cmds;
 pub mod log_cmds;
+pub mod mcp_cmds;
 pub mod timecode_cmds;
 pub mod midi_cmds;
 pub mod network_cmds;

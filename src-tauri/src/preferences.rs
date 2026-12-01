@@ -314,9 +314,9 @@ pub struct NetworkInterfaceConfig {
 #[serde(rename_all = "snake_case")]
 pub enum CueColorStyle {
     /// A 4px tinted strip along the left edge of the row (original look).
-    #[default]
     Stripe,
     /// The entire row background tinted with the cue's colour.
+    #[default]
     FullRow,
 }
 
@@ -380,13 +380,18 @@ pub struct DisplayPreferences {
     #[serde(default)]
     pub timer_floating: bool,
 
-    /// UI colour theme: `"dark"`, `"light"`, or `"system"` (follows OS setting).
+    /// UI colour theme: `"dark"`, `"navy"`, `"light_gray"`, `"light"`, or `"system"` (follows OS setting).
     #[serde(default = "DisplayPreferences::default_theme")]
     pub theme: String,
 
     /// How a cue's colour tag is rendered in the Cue List (stripe vs full row).
     #[serde(default)]
     pub cue_color_style: CueColorStyle,
+
+    /// Opacity / intensity (0.0..=1.0) for full-row cue background tinting.
+    /// Default 0.25 matches the calibrated baseline tints.
+    #[serde(default = "DisplayPreferences::default_cue_color_opacity")]
+    pub cue_color_opacity: f32,
 
     /// Projector-alignment transform of the main output (Preferences →
     /// Display), applied by the output engine's warp pass.
@@ -401,10 +406,11 @@ pub struct DisplayPreferences {
 }
 
 impl DisplayPreferences {
-    fn default_theme()           -> String { "system".into() }
-    fn default_timer_font()      -> String { crate::bundled_fonts::FONT_FAMILY.into() }
-    fn default_timer_font_size() -> u32   { 120 }
-    fn default_timer_margin()    -> u32   { 50 }
+    fn default_theme()              -> String { "system".into() }
+    fn default_timer_font()         -> String { crate::bundled_fonts::FONT_FAMILY.into() }
+    fn default_timer_font_size()    -> u32   { 120 }
+    fn default_timer_margin()       -> u32   { 50 }
+    fn default_cue_color_opacity()  -> f32   { 0.25 }
 }
 
 impl Default for DisplayPreferences {
@@ -421,6 +427,7 @@ impl Default for DisplayPreferences {
             timer_floating:     false,
             theme:              Self::default_theme(),
             cue_color_style:    CueColorStyle::default(),
+            cue_color_opacity:  Self::default_cue_color_opacity(),
             output_transform:   crate::engine::output_engine::OutputTransform::default(),
             timer_output:       None,
         }
@@ -478,5 +485,31 @@ mod tests {
         let json = serde_json::to_string(&AudioBackend::default()).unwrap();
         let back: AudioBackend = serde_json::from_str(&json).unwrap();
         assert_eq!(back.for_this_platform(), AudioBackend::default());
+    }
+
+    #[test]
+    fn cue_color_style_defaults_to_full_row_and_deserializes_variants() {
+        assert_eq!(CueColorStyle::default(), CueColorStyle::FullRow);
+        assert_eq!(
+            DisplayPreferences::default().cue_color_style,
+            CueColorStyle::FullRow
+        );
+        assert_eq!(
+            serde_json::from_str::<CueColorStyle>("\"stripe\"").unwrap(),
+            CueColorStyle::Stripe
+        );
+        assert_eq!(
+            serde_json::from_str::<CueColorStyle>("\"full_row\"").unwrap(),
+            CueColorStyle::FullRow
+        );
+    }
+
+    #[test]
+    fn cue_color_opacity_defaults_and_roundtrips() {
+        assert!((DisplayPreferences::default().cue_color_opacity - 0.25).abs() < f32::EPSILON);
+        let empty: DisplayPreferences = serde_json::from_str("{}").unwrap();
+        assert!((empty.cue_color_opacity - 0.25).abs() < f32::EPSILON);
+        let custom: DisplayPreferences = serde_json::from_str("{\"cue_color_opacity\": 0.65}").unwrap();
+        assert!((custom.cue_color_opacity - 0.65).abs() < 1e-6);
     }
 }

@@ -5,8 +5,8 @@ import { relinkMedia } from "../../lib/commands";
 import type { CueValidation, Severity } from "../../lib/types";
 
 const SEVERITY_COLOR: Record<Severity, string> = {
-  error: "#ef4444",
-  warning: "#fbbf24",
+  error: "var(--wc-status-danger)",
+  warning: "var(--wc-status-warning)",
 };
 
 /** Modal listing every cue with unresolved dependencies, with inline relink. */
@@ -50,7 +50,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)",
+        background: "var(--wc-backdrop)",
         display: "flex", alignItems: "center", justifyContent: "center",
       }}
       onClick={onClose}
@@ -61,7 +61,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 12, padding: "24px 28px", width: 640, maxHeight: "80vh",
           display: "flex", flexDirection: "column",
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ display: "flex", alignItems: "baseline", gap: 12, marginBottom: 4 }}>
@@ -72,7 +72,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
 
         <div style={{ fontSize: 12, color: "var(--wc-text-secondary)", marginBottom: 18 }}>
           {validation.length === 0 ? (
-            <span style={{ color: "#86efac" }}>✓ No problems found — the show is ready.</span>
+            <span style={{ color: "var(--wc-cue-green-soft)" }}>✓ No problems found — the show is ready.</span>
           ) : (
             <>
               <span style={{ color: SEVERITY_COLOR.error }}>{errorCount} error{errorCount > 1 ? "s" : ""}</span>
@@ -89,7 +89,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
               key={v.cue_id}
               style={{
                 border: "1px solid var(--wc-border)", borderRadius: 8,
-                padding: "10px 12px", background: "rgba(255,255,255,0.02)",
+                padding: "10px 12px", background: "var(--wc-surface-subtle)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>

@@ -124,6 +124,15 @@ pub enum AudioCommand {
     SetMasterGain { gain: f32 },
     /// Instantly seek a voice to the given frame position.
     Seek { voice_id: VoiceId, frame_pos: u64 },
+    /// Live-update a voice's start/end trim boundaries, remaining loop count,
+    /// and playback rate multiplier.
+    SetTrim {
+        voice_id: VoiceId,
+        start_frame: u64,
+        end_frame: Option<u64>,
+        loops_remaining: u32,
+        rate: f32,
+    },
     /// Set the patch-gain multiplier (mixer fader) on every voice routed
     /// through the given Output Patch.
     SetPatchGain { patch_id: uuid::Uuid, gain: f32 },
@@ -136,6 +145,10 @@ pub enum AudioCommand {
     /// is a fixed array, so this allocates nothing in the callback.  One
     /// command per cell keeps this enum (and the ring buffer) small.
     SetCrosspoint { voice_id: VoiceId, input: u8, output: u8, gain: f32 },
+    /// Replace a voice's entire level matrix in a single RT-safe command.
+    /// [`LevelMatrix`](crate::engine::voice::LevelMatrix) is a fixed `Copy` array,
+    /// so this requires zero heap allocation or deallocation in the callback.
+    SetLevelMatrix { voice_id: VoiceId, matrix: crate::engine::voice::LevelMatrix },
     /// Drop a voice's level matrix, returning it to pan + Output Patch routing.
     ClearLevelMatrix { voice_id: VoiceId },
     /// Panic: immediately silence every voice in the pool, whatever its state.

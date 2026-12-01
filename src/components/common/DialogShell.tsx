@@ -20,7 +20,7 @@ export function DialogShell({ title, subtitle, confirmLabel, canConfirm, onCance
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 10000,
-        background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center",
+        background: "var(--wc-backdrop)", display: "flex", alignItems: "center", justifyContent: "center",
       }}
       onClick={onCancel}
       onContextMenu={(e) => e.preventDefault()}
@@ -34,7 +34,7 @@ export function DialogShell({ title, subtitle, confirmLabel, canConfirm, onCance
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 8, padding: 20, minWidth: 320,
-          boxShadow: "0 16px 48px rgba(0,0,0,0.6)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ fontSize: 14, fontWeight: 600, color: "var(--wc-text-bright)", marginBottom: 4 }}>

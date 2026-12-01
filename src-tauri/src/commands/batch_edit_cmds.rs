@@ -6,7 +6,7 @@ use serde::Deserialize;
 use tauri::{Emitter, State};
 use uuid::Uuid;
 
-use super::cue_cmds::{apply_cue_properties, merge_properties, MergePolicy};
+use super::cue_cmds::{apply_cue_properties_with_engines, merge_properties, MergePolicy};
 use crate::{
     cue::{registry::CueRegistry, traits::Cue, types::CueType},
     show::cue_list::CueList,
@@ -26,6 +26,41 @@ pub struct CueEdit {
     pub properties: serde_json::Value,
 }
 
+/// Core implementation of [`update_cues`], decoupled from Tauri's `State` /
+/// `AppHandle` so unit tests can exercise multi-cue batch updates + single-step
+/// undo directly.
+pub(crate) fn apply_update_cues(
+    parsed: &[(Uuid, serde_json::Value)],
+    audio_engine: &crate::engine::AudioEngine,
+    output_engine: &dyn crate::engine::engine_traits::OutputEngineApi,
+    registry: &CueRegistry,
+    ws: &mut crate::show::workspace::Workspace,
+    undo_stack: &std::sync::Mutex<crate::show::undo_stack::UndoHistory>,
+) -> Result<usize, String> {
+    if parsed.is_empty() {
+        return Ok(0);
+    }
+    super::undo_cmds::push_snapshot_for_workspace(ws, undo_stack)?;
+    let mut changed = 0;
+    for (id, properties) in parsed {
+        if apply_cue_properties_with_engines(
+            audio_engine,
+            output_engine,
+            registry,
+            ws,
+            *id,
+            properties,
+            MergePolicy::KnownKeysOnly,
+        )? {
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        ws.mark_modified();
+    }
+    Ok(changed)
+}
+
 /// Apply a batch of edits as a single undo step.
 ///
 /// Keys a cue does not serialise are skipped, so one patch can be sent to a
@@ -40,20 +75,18 @@ pub fn update_cues(
     if parsed.is_empty() {
         return Ok(0);
     }
-    super::undo_cmds::push_current_snapshot(&state)?;
 
-    // Lock order: registry first, then workspace (matches update_cue).
+    // Lock order: registry → workspace → undo_stack (matches undo_cmds.rs).
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    let mut changed = 0;
-    for (id, properties) in &parsed {
-        if apply_cue_properties(&state, &registry, &mut ws, *id, properties, MergePolicy::KnownKeysOnly)? {
-            changed += 1;
-        }
-    }
-    if changed > 0 {
-        ws.mark_modified();
-    }
+    let changed = apply_update_cues(
+        &parsed,
+        &state.audio_engine,
+        state.output_engine.as_ref(),
+        &registry,
+        &mut ws,
+        &state.undo_stack,
+    )?;
     drop(ws);
     drop(registry);
 
@@ -329,5 +362,127 @@ mod tests {
 
         assert_eq!(list.cues.len(), 2);
         assert_eq!(list.cues[1].number(), Some("2"));
+    }
+
+    #[test]
+    fn update_cues_sets_and_clears_output_patch_across_mixed_cues_and_group_child_in_one_undo_step() {
+        use std::sync::Mutex;
+        use crate::{
+            commands::{device_cmds::NoopOutputEngine, undo_cmds::take_snapshot},
+            cue::{
+                mic_cue::{MicCue, MicCueFactory},
+                video_cue::{VideoCue, VideoCueFactory},
+            },
+            engine::AudioEngine,
+            show::{undo_stack::UndoHistory, workspace::Workspace},
+        };
+
+        let mut reg = registry();
+        reg.register(CueType::Video, Box::new(VideoCueFactory));
+        reg.register(CueType::Mic, Box::new(MicCueFactory));
+
+        let (audio_engine, _sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let output_engine = NoopOutputEngine;
+        let undo_stack = Mutex::new(UndoHistory::new());
+
+        let mut ws = Workspace::new("Batch Patch Test");
+        let audio = Box::new(AudioCue::new());
+        let video = Box::new(VideoCue::new());
+        let mic = Box::new(MicCue::new());
+        let child_audio = Box::new(AudioCue::new());
+        let memo = Box::new(MemoCue::new());
+        let (audio_id, video_id, mic_id, child_audio_id, memo_id) = (
+            audio.id(),
+            video.id(),
+            mic.id(),
+            child_audio.id(),
+            memo.id(),
+        );
+        let cl_id = {
+            let cl = ws.active_cue_list_mut().expect("active cue list");
+            cl.push(audio);
+            cl.push(video);
+            cl.push(mic);
+            cl.push(child_audio);
+            cl.push(memo);
+            cl.group_cues(&[child_audio_id]).expect("group child audio");
+            cl.id
+        };
+
+        let patch_id = Uuid::new_v4();
+        let all_ids = [audio_id, video_id, mic_id, child_audio_id, memo_id];
+
+        // 1. Set output_patch_id to Some(patch_id) across mixed cues + group child.
+        let set_edits: Vec<(Uuid, serde_json::Value)> = all_ids
+            .iter()
+            .map(|&id| (id, json!({ "output_patch_id": patch_id.to_string() })))
+            .collect();
+        let changed = apply_update_cues(
+            &set_edits,
+            &audio_engine,
+            &output_engine,
+            &reg,
+            &mut ws,
+            &undo_stack,
+        )
+        .expect("set output_patch_id");
+        assert_eq!(changed, 4, "4 routable cues updated, MemoCue skipped");
+
+        {
+            let cl = ws.active_cue_list().expect("active cue list");
+            assert_eq!(cl.get_recursive(&audio_id).expect("audio").output_patch_id(), Some(patch_id));
+            assert_eq!(cl.get_recursive(&video_id).expect("video").output_patch_id(), Some(patch_id));
+            assert_eq!(cl.get_recursive(&mic_id).expect("mic").output_patch_id(), Some(patch_id));
+            assert_eq!(cl.get_recursive(&child_audio_id).expect("child").output_patch_id(), Some(patch_id));
+            assert_eq!(cl.get_recursive(&memo_id).expect("memo").output_patch_id(), None);
+            assert!(cl.get_recursive(&memo_id).expect("memo").serialize().get("output_patch_id").is_none());
+        }
+
+        // Verify ONE undo step recorded for setting the patch.
+        {
+            let mut history = undo_stack.lock().expect("undo lock");
+            let cur = take_snapshot(ws.active_cue_list().expect("active cue list"));
+            let prev = history.undo(cl_id, cur).expect("one undo step");
+            assert!(!history.can_undo(cl_id), "batch set must be exactly one undo step");
+            assert!(prev.cues.iter().all(|cs| cs.json.get("output_patch_id").is_none_or(|v| v.is_null())));
+        }
+
+        // 2. Clear output_patch_id back to None (Default) in one undo step.
+        let clear_edits: Vec<(Uuid, serde_json::Value)> = all_ids
+            .iter()
+            .map(|&id| (id, json!({ "output_patch_id": serde_json::Value::Null })))
+            .collect();
+        let cleared = apply_update_cues(
+            &clear_edits,
+            &audio_engine,
+            &output_engine,
+            &reg,
+            &mut ws,
+            &undo_stack,
+        )
+        .expect("clear output_patch_id");
+        assert_eq!(cleared, 4, "4 routable cues cleared, MemoCue skipped");
+
+        {
+            let cl = ws.active_cue_list().expect("active cue list");
+            for &id in &all_ids {
+                assert_eq!(
+                    cl.get_recursive(&id).expect("cue exists").output_patch_id(),
+                    None,
+                    "cue {id} should be reset to default patch"
+                );
+            }
+        }
+
+        // Verify ONE undo step recorded for clearing the patch.
+        {
+            let mut history = undo_stack.lock().expect("undo lock");
+            let cur = take_snapshot(ws.active_cue_list().expect("active cue list"));
+            let prev = history.undo(cl_id, cur).expect("one undo step for clear");
+            assert!(!history.can_undo(cl_id), "batch clear must be exactly one undo step");
+            // Pre-clear snapshot had patch_id on audio_id.
+            let audio_snap = prev.cues.iter().find(|cs| cs.json["id"] == audio_id.to_string()).expect("audio snap");
+            assert_eq!(audio_snap.json["output_patch_id"], patch_id.to_string());
+        }
     }
 }

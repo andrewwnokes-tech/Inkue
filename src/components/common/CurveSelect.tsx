@@ -103,7 +103,7 @@ export function CurveSelect({
             border: "1px solid var(--wc-border-strong)",
             borderRadius: 5,
             overflow: "hidden",
-            boxShadow: "0 8px 24px rgba(0,0,0,0.6)",
+            boxShadow: "var(--wc-shadow-menu)",
           }}
         >
           {FADE_CURVES.map((c) => (

@@ -297,6 +297,11 @@ pub fn update_display_preferences(
         ws.preferences.display.timer_position      = prefs.timer_position;
         ws.preferences.display.timer_margin        = prefs.timer_margin;
         ws.preferences.display.cue_color_style     = prefs.cue_color_style;
+        ws.preferences.display.cue_color_opacity   = if prefs.cue_color_opacity.is_finite() {
+            prefs.cue_color_opacity.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
         ws.preferences.display.timer_output        = prefs.timer_output;
         ws.mark_modified();
         // The timer may have moved to another output: no need to wait for the

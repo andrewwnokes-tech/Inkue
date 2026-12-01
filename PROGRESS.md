@@ -1,6 +1,6 @@
-# Inkue — Project state as of 2026-10-06
+# Inkue — Project state as of 2026-11-23
 
-## Current version: 1.4.0 — multiple video outputs + exact crossfades, multi-cue editing from the right-click menu, scrubbing from the Active panel (1.3.5: Linux AppImage `.DirIcon` fix)
+## Current version: 1.4.0 — Multi-device/channel audio routing polish, MP3 drag-and-drop & waveform trim/loop/playhead tools, Local HTTP API & MCP Server with Showtime Lock, Windows packaging & E2E suites
 
 ## cargo build result
 
@@ -13,8 +13,7 @@ three OS.
 
 ## cargo test result
 
-**`cargo test --lib` → 539 pass, 0 failures** (verified 2026-10-06 on Windows, clippy clean;
-530 earlier that day on Windows and on Linux in WSL Ubuntu 24.04; 465 on 2026-10-05; run the full
+**`cargo test --lib` → 560 pass, 0 failures** (verified 2026-11-23 on Windows, `cargo clippy -- -D warnings` clean; plus `mcp_server_tests` 6/6 pass covering all 11 MCP tools incl. `manage_cue_lists`/`save_workspace`/`open_workspace` (`discard_unsaved` guard)/`ui_inspect`/`ui_action`, invalid clip-range rejection, relink trim clamp (`clamped_trims` + 1s window), mid-playback `start_time_ms` edit without jumping live audio, stopped-target fade filtering, duplicate cue list name rejection, cross-list `set_playhead`, non-switching secondary `apply_show_plan`, compact `get_show_state` with `active_cues`/live `playhead_time_ms` & `remaining_ms`, and Memo `standby` reset; Vitest 100/100 pass; run the full
 `cargo test` from `src-tauri/` after closing the dev server, which holds `inkue.exe` /
 `libmpv-2.dll`. Never force-kill `cargo` mid-build — corrupts the incremental cache
 → `LNK anon.*.llvm.*`; if it happens, delete `target/debug/incremental`).
@@ -221,6 +220,36 @@ this drift.
 
 Condensed log — what each version changed and the key files. Bug entries keep the
 fix, not the full investigation.
+
+### 1.4.0 (2026-11-23) — Audio routing polish, MP3 drag-and-drop, waveform playback tools, Local HTTP/MCP server & Showtime Lock
+
+- **Multi-device & multi-channel audio engine (`engine/audio_engine.rs`, `engine/voice.rs`, `commands/device_cmds.rs`, `tests/audio_routing_tests.rs`):**
+  Non-disruptive aux stream reconciliation (`reconcile_aux_streams`), lock-free
+  fractional sample-rate accumulation across `44.1 / 48 / 96 kHz`, scoped
+  matrix/channel health alerts, graceful USB/WASAPI disconnect fallback, and
+  `assign_cue_output_route` + direct **Output Device** / **Output Channels**
+  selectors in `Inspector/LevelsTab.tsx`.
+- **MP3 decoding & drag-and-drop ingestion (`cue/media_decode.rs`, `commands/cue_cmds.rs`, `CueListView.tsx`, `CartView.tsx`, `dragDrop.test.ts`):**
+  Symphonia gapless + non-gapless + libmpv fallback chain (`probe_audio_metadata`
+  and `decode_audio_track`), bounded background decode worker pool, HiDPI drop
+  coordinate scaling, Cart View tile drops, and toast feedback for unsupported
+  or failed drops (validated against 50 real MP3 files).
+- **Waveform playback tools (`voice.rs`, `ring_command.rs`, `WaveformViewer.tsx`, `TrimStrip.tsx`, `ClipEditorDock.tsx`, `TimeTab.tsx`):**
+  Start/Stop trim markers, real-time loop wrapping strictly between
+  `start_frame` and `end_frame`, live `AudioCommand::SetTrim` updates while
+  playing, moving waveform playhead cursor, click/drag waveform seeking +
+  custom Standby playhead start (`playhead_time_ms`), and trimmed play-length
+  (`clip_duration_ms`) and countdown display.
+- **Local HTTP API & MCP Server + Showtime Lock (`mcp_server.rs`, `commands/mcp_cmds.rs`, `machine_config.rs`, `scripts/inkue-mcp-bridge.mjs`, `App.tsx`, `tests/mcp_server_tests.rs`):**
+  Localhost HTTP/1.1 + JSON-RPC 2.0 MCP server on `127.0.0.1:19520` exposing
+  `get_show_state`, `scan_audio_folder`, `build_stingers`, `apply_show_plan`,
+  `batch_update_cues`, and `transport_control` with real-time UI updates and
+  undo snapshots; header **Showtime Lock** toggle (`data-testid="mcp-showtime-toggle"`)
+  blocks external LLM mutations/triggers during shows; stdio bridge registered
+  for Antigravity, Claude, and Codex.
+- **E2E suites & Windows packaging (`tests-e2e/`, `tauri.windows.conf.json`):**
+  Added Rust Tiers 1–4 E2E tests and Playwright WebView2 UI runner, and bundled
+  `WebView2Loader.dll` alongside `libmpv-2.dll` in Windows installer resources.
 
 ### 1.4.0 (2026-10-06) — part 3: Scrub from the Active panel
 

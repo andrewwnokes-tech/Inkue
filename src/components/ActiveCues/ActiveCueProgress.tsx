@@ -57,7 +57,7 @@ export function ActiveCueProgress({ cueId, timeline, positionMs, seekable, color
         style={{
           position: "absolute", left: 0, bottom: 0, width: "100%",
           height: active ? 4 : 2,
-          background: active ? "rgba(255,255,255,0.08)" : "transparent",
+          background: active ? "var(--wc-hover-overlay)" : "transparent",
           transition: "height 80ms ease-out",
         }}
       >

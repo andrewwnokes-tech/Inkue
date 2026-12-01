@@ -179,7 +179,7 @@ export function CueListTabs({ onRefresh }: { onRefresh: () => void }) {
             position: "fixed", left: contextMenu.x, top: contextMenu.y,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)", borderRadius: 6,
             padding: "4px 0", zIndex: 9999, minWidth: 160,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.7)",
+            boxShadow: "var(--wc-shadow-menu)",
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -291,7 +291,7 @@ function CueListTcSync({ activeCueListId }: { activeCueListId: string | null }) 
             position: "fixed", left: anchor.x, top: anchor.y, transform: "translateX(-100%)",
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
             borderRadius: 6, padding: 12, zIndex: 9999, width: 240,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.7)",
+            boxShadow: "var(--wc-shadow-menu)",
             display: "flex", flexDirection: "column", gap: 10,
           }}
         >
@@ -369,7 +369,7 @@ function ContextMenuItem({
         display: "block", width: "100%", padding: "6px 14px",
         background: hov && !disabled ? "var(--wc-bg-hover)" : "transparent",
         border: "none", textAlign: "left", fontSize: 13, cursor: disabled ? "default" : "pointer",
-        color: disabled ? "var(--wc-text-faint)" : danger ? "#f87171" : "var(--wc-text)",
+        color: disabled ? "var(--wc-text-faint)" : danger ? "var(--wc-status-danger)" : "var(--wc-text)",
       }}
     >
       {label}

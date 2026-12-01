@@ -23,7 +23,7 @@ export function OscMonitor({ onClose }: { onClose: () => void }) {
         background: "var(--wc-bg-deepest)",
         border: "1px solid var(--wc-border-strong)",
         borderRadius: 8,
-        boxShadow: "0 8px 32px rgba(0,0,0,0.7)",
+        boxShadow: "var(--wc-shadow-menu)",
         zIndex: 9999,
         display: "flex",
         flexDirection: "column",
@@ -43,7 +43,7 @@ export function OscMonitor({ onClose }: { onClose: () => void }) {
           flexShrink: 0,
         }}
       >
-        <span style={{ color: "#4ade80", fontSize: 10 }}>●</span>
+        <span style={{ color: "var(--wc-status-running)", fontSize: 10 }}>●</span>
         <span style={{ color: "var(--wc-text-secondary)", fontWeight: 600, fontSize: 12, flex: 1 }}>
           OSC Monitor
         </span>
@@ -95,7 +95,7 @@ export function OscMonitor({ onClose }: { onClose: () => void }) {
                 <div>
                   <span
                     style={{
-                      color: known ? "#4ade80" : "#f97316",
+                      color: known ? "var(--wc-status-running)" : "var(--wc-status-paused)",
                       fontWeight: 600,
                     }}
                   >
@@ -107,7 +107,7 @@ export function OscMonitor({ onClose }: { onClose: () => void }) {
                     </span>
                   )}
                   {!known && (
-                    <span style={{ color: "#ef4444", marginLeft: 8, fontSize: 10 }}>
+                    <span style={{ color: "var(--wc-status-danger)", marginLeft: 8, fontSize: 10 }}>
                       ← unknown
                     </span>
                   )}
@@ -127,8 +127,8 @@ export function OscMonitor({ onClose }: { onClose: () => void }) {
         color: "var(--wc-text-faint)",
         flexShrink: 0,
       }}>
-        <span style={{ color: "#4ade80" }}>■</span> matched &nbsp;
-        <span style={{ color: "#f97316" }}>■</span> unknown &nbsp;·&nbsp; max 100 entries
+        <span style={{ color: "var(--wc-status-running)" }}>■</span> matched &nbsp;
+        <span style={{ color: "var(--wc-status-paused)" }}>■</span> unknown &nbsp;·&nbsp; max 100 entries
       </div>
     </div>
   );

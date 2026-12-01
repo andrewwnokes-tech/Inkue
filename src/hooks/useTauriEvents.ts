@@ -12,6 +12,7 @@ import type {
   CueStateChangedEvent,
   CueTimeUpdateEvent,
   DeviceChangedEvent,
+  DisplayPreferences,
   OutputKeyEvent,
   PlayheadMovedEvent,
 } from "../lib/types";
@@ -21,7 +22,7 @@ interface TauriEventsOptions {
 }
 
 export function useTauriEvents({ onLoadError }: TauriEventsOptions = {}) {
-  const { refreshCues, refreshWorkspaceInfo, refreshValidation, refreshVideoOutputs, refreshHealth, loadDisplayPrefs, loadGeneralPrefs, setPlayheadCueId, updateCueState, setCueLists } =
+  const { refreshCues, refreshWorkspaceInfo, refreshValidation, refreshVideoOutputs, refreshOutputPatches, refreshHealth, loadDisplayPrefs, loadGeneralPrefs, setPlayheadCueId, updateCueState, setCueLists } =
     useWorkspaceStore();
   const { updateMasterLevels, markOscActivity, addOscLog } = useTransportStore();
   const { setTiming, clearTiming } = useTimingStore();
@@ -55,6 +56,7 @@ export function useTauriEvents({ onLoadError }: TauriEventsOptions = {}) {
             elapsed_ms: e.payload.elapsed_ms,
             action_elapsed_ms: e.payload.action_elapsed_ms,
             remaining_ms: e.payload.remaining_ms,
+            media_pos_ms: e.payload.media_pos_ms ?? null,
           });
         })
       );
@@ -77,6 +79,7 @@ export function useTauriEvents({ onLoadError }: TauriEventsOptions = {}) {
           await refreshCues();
           await refreshWorkspaceInfo();
           await refreshVideoOutputs();
+          await refreshOutputPatches();
           scheduleValidation();
         })
       );
@@ -116,6 +119,20 @@ export function useTauriEvents({ onLoadError }: TauriEventsOptions = {}) {
           await loadDisplayPrefs();
           await loadGeneralPrefs();
         })
+      );
+
+      unlisteners.push(
+        await listen<Partial<Pick<DisplayPreferences, "theme" | "cue_color_style" | "cue_color_opacity">> | null>(
+          "display-prefs-preview",
+          async (e) => {
+            if (e.payload === null) {
+              await loadDisplayPrefs();
+            } else {
+              const store = useWorkspaceStore.getState();
+              store.setDisplayPrefs({ ...store.displayPrefs, ...e.payload });
+            }
+          }
+        )
       );
 
       unlisteners.push(

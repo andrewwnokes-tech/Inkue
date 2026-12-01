@@ -60,6 +60,7 @@ Thumbs.db
 
 
 # Logs
+/logs/
 *.log
 npm-debug.log*
 
@@ -74,3 +75,10 @@ vendor/mpv/
 
 # Release-asset copies downloaded during verification
 latest.json
+
+# E2E build artifacts & Python cache
+tests-e2e/target/
+tests-e2e/ui/__pycache__/
+
+# Local QA appdata
+/work/

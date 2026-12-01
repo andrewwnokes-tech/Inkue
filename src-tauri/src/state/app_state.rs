@@ -4,7 +4,7 @@
 //! accessed from multiple Tauri command handler threads.
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
@@ -72,6 +72,11 @@ pub struct AppState {
     /// MIDI input listener driving per-cue MIDI triggers — `None` while
     /// triggers are disabled for this machine.
     pub midi_listener: Arc<Mutex<Option<Arc<crate::engine::midi_trigger::MidiTriggerListener>>>>,
+    /// Whether the local HTTP API & MCP server accepts external LLM requests
+    /// (`false` = Showtime Lock active, rejecting mid-show LLM edits/triggers).
+    pub mcp_enabled: Arc<AtomicBool>,
+    /// Localhost TCP port for the HTTP API & MCP server (default 19520).
+    pub mcp_port: Arc<AtomicU16>,
 }
 
 impl AppState {
@@ -112,6 +117,8 @@ impl AppState {
             );
         }
 
+        let mcp_cfg = crate::machine_config::load_mcp_config();
+
         Self {
             workspace: Arc::new(Mutex::new(workspace)),
             audio_engine,
@@ -125,6 +132,8 @@ impl AppState {
             last_go_at: Arc::new(AtomicU64::new(0)),
             tc_receiver: Arc::new(Mutex::new(tc_receiver)),
             midi_listener: Arc::new(Mutex::new(None)),
+            mcp_enabled: Arc::new(AtomicBool::new(mcp_cfg.enabled)),
+            mcp_port: Arc::new(AtomicU16::new(mcp_cfg.port)),
         }
     }
 }

@@ -1,7 +1,8 @@
 {
   "bundle": {
     "resources": {
-      "vendor/mpv/libmpv-2.dll": "libmpv-2.dll"
+      "vendor/mpv/libmpv-2.dll": "libmpv-2.dll",
+      "target/release/WebView2Loader.dll": "WebView2Loader.dll"
     },
     "windows": {
       "webviewInstallMode": {

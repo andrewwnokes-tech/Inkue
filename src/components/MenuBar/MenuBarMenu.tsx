@@ -66,7 +66,7 @@ export function MenuBarMenu({ label, title, items, minWidth = 210, onOpen }: Pro
             position: "absolute", left: 0, top: "100%", marginTop: 2,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
             borderRadius: 6, padding: "4px 0", minWidth,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.7)", zIndex: 9999,
+            boxShadow: "var(--wc-shadow-menu)", zIndex: 9999,
           }}
         >
           {items.map((item, i) =>

@@ -1,37 +1,189 @@
-import { useCallback, useEffect, useState } from "react";
-import type { AudioCueData, OutputPatch, VideoCueData } from "../../lib/types";
-import { getNormalizeDb, getOutputPatchTable, setLiveLevel } from "../../lib/commands";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import type { AudioCueData, DeviceInfo, VideoCueData } from "../../lib/types";
+import { expandOutputPatchTargets, summarizeSelectionPatch } from "../../lib/batchEdit";
+import {
+  assignCueOutputRoute,
+  assignCuesOutputRoute,
+  getNormalizeDb,
+  listOutputDevices,
+  setLiveLevel,
+} from "../../lib/commands";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { Field, NumberInput, inputStyle } from "./Field";
 import { Select } from "../common/Select";
 import { LevelMatrixGrid } from "./LevelMatrixGrid";
+
+const MIXED_PATCH_VALUE = "__mixed__";
+
+const CHANNEL_PRESETS: { value: string; label: string; channels: number[] }[] = [
+  { value: "0,1", label: "Ch 1–2 (Stereo)", channels: [0, 1] },
+  { value: "2,3", label: "Ch 3–4 (Stereo)", channels: [2, 3] },
+  { value: "4,5", label: "Ch 5–6 (Stereo)", channels: [4, 5] },
+  { value: "6,7", label: "Ch 7–8 (Stereo)", channels: [6, 7] },
+  { value: "0", label: "Ch 1 (Mono)", channels: [0] },
+  { value: "1", label: "Ch 2 (Mono)", channels: [1] },
+  { value: "2", label: "Ch 3 (Mono)", channels: [2] },
+  { value: "3", label: "Ch 4 (Mono)", channels: [3] },
+];
 
 export function LevelsTab({
   cue,
   isAudio,
   onSave,
+  onRouteAssigned,
 }: {
   cue: AudioCueData | VideoCueData;
   isAudio: boolean;
   onSave: (p: Partial<AudioCueData | VideoCueData>) => void;
+  onRouteAssigned?: (patchId: string) => void;
 }) {
   const [volumeDb, setVolumeDb] = useState(cue.volume_db);
   const [pan, setPan] = useState(isAudio ? (cue as AudioCueData).pan : 0);
   const [normalizing, setNormalizing] = useState(false);
   const [normalizeError, setNormalizeError] = useState<string | null>(null);
-  const [patches, setPatches] = useState<OutputPatch[]>([]);
-  const [defaultPatchId, setDefaultPatchId] = useState<string | null>(null);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
 
-  useEffect(() => {
-    getOutputPatchTable()
-      .then((t) => { setPatches(t.patches); setDefaultPatchId(t.default_patch_id); })
+  const patches = useWorkspaceStore((s) => s.outputPatches);
+  const defaultPatchId = useWorkspaceStore((s) => s.defaultOutputPatchId);
+  const refreshOutputPatches = useWorkspaceStore((s) => s.refreshOutputPatches);
+  const cues = useWorkspaceStore((s) => s.cues);
+  const selectedCueIds = useWorkspaceStore((s) => s.selectedCueIds);
+
+  const patchTargets = useMemo(
+    () => (selectedCueIds.length > 1 ? expandOutputPatchTargets(selectedCueIds, cues) : []),
+    [selectedCueIds, cues],
+  );
+  const patchSummary = useMemo(
+    () => summarizeSelectionPatch(patchTargets, defaultPatchId),
+    [patchTargets, defaultPatchId],
+  );
+  const isMultiPatch = selectedCueIds.length > 1 && patchTargets.length > 1;
+
+  const reloadDevices = useCallback(() => {
+    listOutputDevices()
+      .then(setDevices)
       .catch(console.error);
   }, []);
+
+  useEffect(() => {
+    if (useWorkspaceStore.getState().outputPatches.length === 0) {
+      void refreshOutputPatches();
+    }
+    reloadDevices();
+    const unlistenDevice = listen("device-changed", reloadDevices);
+    return () => {
+      void unlistenDevice.then((unlisten) => unlisten());
+    };
+  }, [reloadDevices, refreshOutputPatches]);
 
   // The patch the cue actually plays through: its own, or the workspace
   // default when it has none. Resolving only `output_patch_id` left every
   // cue on "Default patch" showing a two-column matrix regardless of how many
   // outputs the patch really has.
   const activePatch = patches.find((p) => p.id === (cue.output_patch_id ?? defaultPatchId));
+
+  // Build the device options list: include all enumerated physical devices plus
+  // virtual bus routes so multi-output pre-patching works on any host.
+  const deviceOptions = useMemo(() => {
+    const opts: { id: string; label: string }[] = [
+      { id: "", label: "System Default Output" },
+    ];
+    const seen = new Set<string>([""]);
+    for (const d of devices) {
+      if (!seen.has(d.id)) {
+        seen.add(d.id);
+        opts.push({
+          id: d.id,
+          label: `${d.name} (${d.channels}ch)`,
+        });
+      }
+    }
+    const virtualBuses = [
+      { id: "virtual-aux-a", label: "Aux Bus A (USB / Secondary Out)" },
+      { id: "virtual-aux-b", label: "Aux Bus B (Stage Monitor Out)" },
+      { id: "virtual-aux-c", label: "Aux Bus C (Booth / Cue Out)" },
+    ];
+    for (const vb of virtualBuses) {
+      if (!seen.has(vb.id)) {
+        seen.add(vb.id);
+        opts.push(vb);
+      }
+    }
+    if (activePatch?.device_id && !seen.has(activePatch.device_id)) {
+      seen.add(activePatch.device_id);
+      opts.push({
+        id: activePatch.device_id,
+        label: activePatch.device_id,
+      });
+    }
+    return opts;
+  }, [devices, activePatch?.device_id]);
+
+  const currentDeviceId = activePatch?.device_id ?? "";
+  const currentChannelsKey =
+    activePatch && activePatch.channels.length > 0
+      ? activePatch.channels.join(",")
+      : "0,1";
+
+  const channelOptions = useMemo(() => {
+    const opts = [...CHANNEL_PRESETS];
+    if (!opts.some((o) => o.value === currentChannelsKey)) {
+      const chs = currentChannelsKey
+        .split(",")
+        .map((s) => parseInt(s, 10))
+        .filter((n) => !Number.isNaN(n));
+      opts.push({
+        value: currentChannelsKey,
+        label: `Ch ${chs.map((c) => c + 1).join(",")}`,
+        channels: chs,
+      });
+    }
+    return opts;
+  }, [currentChannelsKey]);
+
+  const handleRouteChange = useCallback(
+    async (nextDeviceId: string, nextChannelsKey: string) => {
+      const preset = channelOptions.find((o) => o.value === nextChannelsKey);
+      const channels = preset ? preset.channels : [0, 1];
+      const devOpt = deviceOptions.find((d) => d.id === nextDeviceId);
+      try {
+        let patchId: string;
+        if (selectedCueIds.length > 1 && patchTargets.length > 0) {
+          patchId = await assignCuesOutputRoute(
+            patchTargets.map((c) => c.id),
+            nextDeviceId,
+            channels,
+            devOpt?.label,
+          );
+        } else {
+          patchId = await assignCueOutputRoute(
+            cue.id,
+            nextDeviceId,
+            channels,
+            devOpt?.label,
+          );
+        }
+        await refreshOutputPatches();
+        if (onRouteAssigned) {
+          onRouteAssigned(patchId);
+        } else {
+          await useWorkspaceStore.getState().refreshCues();
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    },
+    [
+      channelOptions,
+      deviceOptions,
+      cue.id,
+      selectedCueIds.length,
+      patchTargets,
+      refreshOutputPatches,
+      onRouteAssigned,
+    ],
+  );
 
   // Sync when the selected cue changes or after an external save
   useEffect(() => {
@@ -73,12 +225,35 @@ export function LevelsTab({
 
   return (
     <>
+      {isMultiPatch && (
+        <div
+          data-testid="levels-multi-patch-hint"
+          style={{
+            fontSize: 11,
+            color: "var(--wc-accent)",
+            background: "var(--wc-bg-surface)",
+            border: "1px solid var(--wc-border)",
+            borderRadius: 4,
+            padding: "4px 8px",
+            marginBottom: 8,
+          }}
+        >
+          Output Patch &amp; Route applies to {patchTargets.length} cues
+        </div>
+      )}
+
       <Field label="Output Patch">
         <Select
           style={{ ...inputStyle, cursor: "pointer" }}
-          value={cue.output_patch_id ?? ""}
-          onChange={(e) => onSave({ output_patch_id: e.target.value || null })}
+          value={isMultiPatch && patchSummary.kind === "mixed" ? MIXED_PATCH_VALUE : (cue.output_patch_id ?? "")}
+          onChange={(e) => {
+            if (e.target.value === MIXED_PATCH_VALUE) return;
+            onSave({ output_patch_id: e.target.value || null });
+          }}
         >
+          {isMultiPatch && patchSummary.kind === "mixed" && (
+            <option value={MIXED_PATCH_VALUE} disabled>Mixed ({patchTargets.length} cues)</option>
+          )}
           <option value="">Default patch</option>
           {patches.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>
@@ -86,6 +261,34 @@ export function LevelsTab({
           {cue.output_patch_id && !patches.some((p) => p.id === cue.output_patch_id) && (
             <option value={cue.output_patch_id}>(deleted patch — using default)</option>
           )}
+        </Select>
+      </Field>
+
+      <Field label="Output Device">
+        <Select
+          style={{ ...inputStyle, cursor: "pointer" }}
+          value={currentDeviceId}
+          onChange={(e) => void handleRouteChange(e.target.value, currentChannelsKey)}
+        >
+          {deviceOptions.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.label}
+            </option>
+          ))}
+        </Select>
+      </Field>
+
+      <Field label="Output Channels">
+        <Select
+          style={{ ...inputStyle, cursor: "pointer" }}
+          value={currentChannelsKey}
+          onChange={(e) => void handleRouteChange(currentDeviceId, e.target.value)}
+        >
+          {channelOptions.map((c) => (
+            <option key={c.value} value={c.value}>
+              {c.label}
+            </option>
+          ))}
         </Select>
       </Field>
 

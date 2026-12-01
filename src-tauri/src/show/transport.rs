@@ -97,7 +97,10 @@ impl Transport {
                 return Ok(GoResult { triggered, stopped });
             }
 
-            // Advance playhead before triggering (matches QLab behaviour).
+            // Advance playhead before triggering (matches QLab behaviour),
+            // saving the previous position so a failed GO keeps the playhead
+            // on the failing cue instead of marching past it.
+            let prev_playhead = cue_list.playhead_cue_id;
             cue_list.advance_playhead();
 
             // Stop any running cues that should automatically stop on the next GO
@@ -127,11 +130,15 @@ impl Transport {
             }
 
             // Trigger the cue.
-            {
+            let go_res = {
                 let cue = cue_list
                     .get_mut(&cue_id)
                     .ok_or_else(|| anyhow!("Cue not found: {:?}", cue_id))?;
-                cue.go(&self.context)?;
+                cue.go(&self.context)
+            };
+            if let Err(e) = go_res {
+                cue_list.playhead_cue_id = prev_playhead;
+                return Err(e);
             }
 
             // Fade Cues: hand them their targets' voices — and start the cue a
@@ -250,6 +257,15 @@ impl Transport {
                 .find(|c| c.id() == cue_id)
                 .map(|c| (c.continue_mode(), c.post_wait(), c.state() == CueState::Running, c.holds_playhead()))
                 .ok_or_else(|| anyhow!("Cue not found after go: {:?}", cue_id))?;
+
+            // Instant cues (Memo, OSC, MIDI, Stop, Devamp, Control) complete
+            // synchronously inside go() and are not Running, so reset them back
+            // to Standby rather than leaving them stuck in Completed.
+            if !is_still_running {
+                if let Some(cue) = cue_list.get_mut(&cue_id) {
+                    let _ = cue.reset();
+                }
+            }
 
             // Sequential groups retain the outer Playhead while running so that
             // subsequent GOs are routed into the group's internal sequence via

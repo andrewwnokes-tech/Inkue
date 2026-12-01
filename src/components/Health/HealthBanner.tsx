@@ -4,9 +4,9 @@ import { restoreAudioDevice } from "../../lib/commands";
 import type { HealthAlert, HealthLevel } from "../../lib/types";
 
 const LEVEL_STYLE: Record<HealthLevel, { bg: string; border: string; fg: string; icon: string }> = {
-  error:   { bg: "rgba(239,68,68,0.16)",  border: "rgba(239,68,68,0.55)",  fg: "#fca5a5", icon: "●" },
-  warning: { bg: "rgba(251,191,36,0.16)", border: "rgba(251,191,36,0.55)", fg: "#fcd34d", icon: "⚠" },
-  info:    { bg: "rgba(56,189,248,0.16)", border: "rgba(56,189,248,0.55)", fg: "#7dd3fc", icon: "ℹ" },
+  error:   { bg: "rgba(239,68,68,0.16)",  border: "rgba(239,68,68,0.55)",  fg: "var(--wc-badge-err-text)", icon: "●" },
+  warning: { bg: "rgba(251,191,36,0.16)", border: "rgba(251,191,36,0.55)", fg: "var(--wc-status-warning)", icon: "⚠" },
+  info:    { bg: "rgba(56,189,248,0.16)", border: "rgba(56,189,248,0.55)", fg: "var(--wc-status-armed)",   icon: "ℹ" },
 };
 
 /** Maps a backend action id to the command that resolves it. */
@@ -72,7 +72,7 @@ export function HealthBanner() {
                 onClick={() => void runAction(a)}
                 style={{
                   flexShrink: 0,
-                  background: "rgba(255,255,255,0.10)", border: `1px solid ${s.border}`,
+                  background: "var(--wc-surface-subtle)", border: `1px solid ${s.border}`,
                   borderRadius: 5, color: s.fg, cursor: "pointer",
                   fontSize: 11, padding: "2px 10px",
                 }}

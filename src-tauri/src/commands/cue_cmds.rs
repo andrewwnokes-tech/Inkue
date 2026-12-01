@@ -1,6 +1,9 @@
 //! Tauri commands for cue CRUD operations.
 
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    path::Path,
+    sync::{atomic::Ordering, Arc, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -53,12 +56,27 @@ pub struct CueSummary {
     pub is_warning: bool,
     /// True when the cue can be scrubbed while it plays (`seek_cue` moves it).
     pub seekable: bool,
-    /// Duration of one loop iteration (file duration without start/end markers applied
+    /// Duration of one loop iteration (raw file duration without start/end markers
     /// and without the loop-count multiplier).  `None` for non-media cues.
     pub file_duration_ms: Option<u64>,
+    /// Duration of one trimmed playback pass (`(end - start) / rate`, without the
+    /// loop-count multiplier).  `None` for non-media cues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_duration_ms: Option<u64>,
+    /// Start offset into the media file in milliseconds (`None` when unset or
+    /// for non-media cues).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time_ms: Option<u64>,
+    /// Optional custom standby playhead offset in milliseconds (Audio cues only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playhead_time_ms: Option<u64>,
     /// Human-readable description of the warning condition, when `is_warning` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning_message: Option<String>,
+    /// Explicit Output Patch UUID assigned to this cue (`None` when using the
+    /// workspace default patch or for cue types with no audio output).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_patch_id: Option<String>,
     /// Name of the Output Patch this cue plays through — explicit patch, or
     /// the workspace default for audio-producing cues with none assigned.
     /// `None` for cue types with no audio output (Output column stays empty).
@@ -161,6 +179,7 @@ impl PatchTable<'_> {
 fn summarise(cue: &dyn Cue, workspace_dir: Option<&std::path::Path>, patches: &PatchTable) -> CueSummary {
     let warning_message = check_warning(cue);
     CueSummary {
+        output_patch_id: cue.output_patch_id().map(|id| id.to_string()),
         output_patch_name: patches.name_for(cue),
         id: cue.id().to_string(),
         cue_type: cue.cue_type(),
@@ -182,6 +201,9 @@ fn summarise(cue: &dyn Cue, workspace_dir: Option<&std::path::Path>, patches: &P
         seekable: cue.supports_seek(),
         warning_message,
         file_duration_ms: cue.file_duration().map(|d| d.as_millis() as u64),
+        clip_duration_ms: cue.clip_duration().map(|d| d.as_millis() as u64),
+        start_time_ms: cue.start_time().map(|d| d.as_millis() as u64),
+        playhead_time_ms: cue.playhead_time().map(|d| d.as_millis() as u64),
         children: cue.child_cues().map(|ch| {
             ch.iter().map(|c| summarise(c.as_ref(), workspace_dir, patches)).collect()
         }),
@@ -196,8 +218,7 @@ fn summarise(cue: &dyn Cue, workspace_dir: Option<&std::path::Path>, patches: &P
 // ---------------------------------------------------------------------------
 
 /// Return a compact summary of every cue in the active cue list.
-#[tauri::command]
-pub fn get_all_cues(state: State<'_, AppState>) -> Result<Vec<CueSummary>, String> {
+pub fn list_active_cues_internal(state: &AppState) -> Result<Vec<CueSummary>, String> {
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
     let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
     let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
@@ -219,6 +240,11 @@ pub fn get_all_cues(state: State<'_, AppState>) -> Result<Vec<CueSummary>, Strin
         .collect();
 
     Ok(summaries)
+}
+
+#[tauri::command]
+pub fn get_all_cues(state: State<'_, AppState>) -> Result<Vec<CueSummary>, String> {
+    list_active_cues_internal(&state)
 }
 
 /// Return the full serialised JSON for a single cue.
@@ -276,16 +302,25 @@ pub fn remove_cue(
 ) -> Result<(), String> {
     super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
-    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    ws.mark_modified();
-    let stop_fade_ms = ws.preferences.audio.default_fade_out_ms;
-    let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
-    // Removing the Cue object does not stop its engine voice — it would
-    // otherwise keep playing, orphaned, with no cue row left to reach it.
-    if let Some(cue) = cue_list.get_mut_recursive(&id) {
-        stop_if_live(cue, &state, stop_fade_ms);
+    let mut removed_ids = Vec::new();
+    {
+        let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        ws.mark_modified();
+        let stop_fade_ms = ws.preferences.audio.default_fade_out_ms;
+        let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
+        // Removing the Cue object does not stop its engine voice — it would
+        // otherwise keep playing, orphaned, with no cue row left to reach it.
+        if let Some(cue) = cue_list.get_mut_recursive(&id) {
+            collect_cue_ids_recursive(cue, &mut removed_ids);
+            stop_if_live(cue, &state, stop_fade_ms);
+        } else {
+            removed_ids.push(id);
+        }
+        cue_list.remove_anywhere(&id).map_err(|e| e.to_string())?;
     }
-    cue_list.remove_anywhere(&id).map_err(|e| e.to_string())?;
+    if cleanup_removed_cues(&removed_ids, &state.loading_cues) {
+        let _ = app_handle.emit("health-changed", ());
+    }
     let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
     Ok(())
 }
@@ -320,18 +355,27 @@ pub fn remove_cues(
         .iter()
         .map(|s| s.parse::<Uuid>().map_err(|e| e.to_string()))
         .collect::<Result<_, _>>()?;
-    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    ws.mark_modified();
-    let stop_fade_ms = ws.preferences.audio.default_fade_out_ms;
-    let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
-    // See remove_cue: stop each target before it is removed so no engine
-    // voice is left orphaned and playing.
-    for id in &ids {
-        if let Some(cue) = cue_list.get_mut_recursive(id) {
-            stop_if_live(cue, &state, stop_fade_ms);
+    let mut removed_ids = Vec::new();
+    {
+        let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        ws.mark_modified();
+        let stop_fade_ms = ws.preferences.audio.default_fade_out_ms;
+        let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
+        // See remove_cue: stop each target before it is removed so no engine
+        // voice is left orphaned and playing.
+        for id in &ids {
+            if let Some(cue) = cue_list.get_mut_recursive(id) {
+                collect_cue_ids_recursive(cue, &mut removed_ids);
+                stop_if_live(cue, &state, stop_fade_ms);
+            } else {
+                removed_ids.push(*id);
+            }
         }
+        cue_list.remove_many_anywhere(&ids).map_err(|e| e.to_string())?;
     }
-    cue_list.remove_many_anywhere(&ids).map_err(|e| e.to_string())?;
+    if cleanup_removed_cues(&removed_ids, &state.loading_cues) {
+        let _ = app_handle.emit("health-changed", ());
+    }
     let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
     Ok(())
 }
@@ -579,8 +623,30 @@ pub fn merge_properties(
 ///
 /// The caller holds both locks and has already pushed the undo snapshot.
 /// Returns `false` when `policy` left nothing to write (the cue is untouched).
-pub(super) fn apply_cue_properties(
+pub(crate) fn apply_cue_properties(
     state: &AppState,
+    registry: &crate::cue::registry::CueRegistry,
+    ws: &mut crate::show::workspace::Workspace,
+    id: Uuid,
+    properties: &serde_json::Value,
+    policy: MergePolicy,
+) -> Result<bool, String> {
+    apply_cue_properties_with_engines(
+        &state.audio_engine,
+        state.output_engine.as_ref(),
+        registry,
+        ws,
+        id,
+        properties,
+        policy,
+    )
+}
+
+/// Core property-merge and live-engine-push helper, shared by Tauri commands
+/// and the local MCP/HTTP server.
+pub(crate) fn apply_cue_properties_with_engines(
+    audio_engine: &crate::engine::AudioEngine,
+    output_engine: &dyn crate::engine::engine_traits::OutputEngineApi,
     registry: &crate::cue::registry::CueRegistry,
     ws: &mut crate::show::workspace::Workspace,
     id: Uuid,
@@ -611,9 +677,73 @@ pub(super) fn apply_cue_properties(
             return Ok(false);
         }
 
+        // If start_time_ms or end_time_ms was updated without an explicit
+        // playhead_time_ms in the same patch, reset any custom standby playhead
+        // back to the new start marker (or clamp it into [start, end)).
+        if let Some(props_obj) = properties.as_object() {
+            let start_edited = props_obj.contains_key("start_time_ms");
+            let end_edited = props_obj.contains_key("end_time_ms");
+            let ph_edited = props_obj.contains_key("playhead_time_ms");
+            if (start_edited || end_edited) && !ph_edited {
+                if let Some(obj) = json.as_object_mut() {
+                    if start_edited {
+                        obj.insert("playhead_time_ms".to_string(), serde_json::Value::Null);
+                    } else if let Some(ph_ms) = obj.get("playhead_time_ms").and_then(|v| v.as_u64()) {
+                        let s_ms = obj.get("start_time_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let e_ms = obj.get("end_time_ms").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                        if ph_ms < s_ms || ph_ms >= e_ms {
+                            obj.insert("playhead_time_ms".to_string(), serde_json::Value::Null);
+                        }
+                    }
+                }
+            }
+        }
+
         let new_file_path = json.get("file_path").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let file_unchanged = old_file_path == new_file_path;
+        if file_unchanged && matches!(cue.cue_type(), CueType::Audio | CueType::Video) {
+            let file_dur_ms = cue.file_duration().map(|d| d.as_millis() as u64);
+            let start_edited = properties
+                .as_object()
+                .is_some_and(|o| o.contains_key("start_time_ms"));
+            let end_edited = properties
+                .as_object()
+                .is_some_and(|o| o.contains_key("end_time_ms"));
+            if let Some(obj) = json.as_object_mut() {
+                if let Some(fd) = file_dur_ms.filter(|&d| d > 0) {
+                    if let Some(end_ms) = obj.get("end_time_ms").and_then(|v| v.as_u64()) {
+                        let clamped_end = end_ms.min(fd);
+                        obj.insert("end_time_ms".into(), serde_json::json!(clamped_end));
+                    }
+                    let eff_end = obj.get("end_time_ms").and_then(|v| v.as_u64()).unwrap_or(fd);
+                    let eff_start = obj.get("start_time_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if (start_edited || end_edited) && eff_start >= eff_end {
+                        return Err(format!(
+                            "Invalid clip range: start_time_ms ({eff_start}ms) must be earlier than end ({eff_end}ms)"
+                        ));
+                    }
+                    if let Some(ph_ms) = obj.get("playhead_time_ms").and_then(|v| v.as_u64()) {
+                        let clamped_ph = ph_ms.clamp(eff_start, eff_end);
+                        if clamped_ph <= eff_start {
+                            obj.insert("playhead_time_ms".into(), serde_json::Value::Null);
+                        } else {
+                            obj.insert("playhead_time_ms".into(), serde_json::json!(clamped_ph));
+                        }
+                    }
+                } else if let (Some(start_ms), Some(end_ms)) = (
+                    obj.get("start_time_ms").and_then(|v| v.as_u64()),
+                    obj.get("end_time_ms").and_then(|v| v.as_u64()),
+                ) {
+                    if (start_edited || end_edited) && start_ms >= end_ms {
+                        return Err(format!(
+                            "Invalid clip range: start_time_ms ({start_ms}ms) must be earlier than end_time_ms ({end_ms}ms)"
+                        ));
+                    }
+                }
+            }
+        }
         let mut preserved_audio = collect_decoded_audio(cue);
-        if old_file_path != new_file_path {
+        if !file_unchanged {
             preserved_audio.remove(&id);
         }
         let runtime = cue.runtime_state();
@@ -643,34 +773,60 @@ pub(super) fn apply_cue_properties(
     // on the output window.
     let live_visual = new_cue
         .playing_voice_id()
-        .filter(|voice_id| state.output_engine.is_current_voice(*voice_id))
+        .filter(|voice_id| output_engine.is_current_voice(*voice_id))
         .map(|voice_id| (voice_id, new_cue.visual_geometry(), new_cue.layer_style()));
+    let trim_changed = properties.as_object().is_some_and(|o| {
+        o.contains_key("start_time_ms")
+            || o.contains_key("end_time_ms")
+            || o.contains_key("loop_count")
+            || o.contains_key("rate")
+    });
+    let live_trim_spec = if trim_changed {
+        new_cue.extract_decoded_audio().map(|(_, _, sr, _)| {
+            let j = new_cue.serialize();
+            let start_ms = j.get("start_time_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let end_ms = j.get("end_time_ms").and_then(|v| v.as_u64());
+            let loop_count = j.get("loop_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let rate = j.get("rate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let start_frame = (start_ms as f64 / 1000.0 * sr as f64) as u64;
+            let end_frame = end_ms.map(|e| (e as f64 / 1000.0 * sr as f64) as u64);
+            (start_frame, end_frame, loop_count, rate)
+        })
+    } else {
+        None
+    };
     cue_list.replace_cue_recursive(&id, new_cue);
     if let Some(p) = live {
         // A Video Cue reports its *visual* voice; the sound lives on the
         // paired audio voice. Sending the visual id straight to the
         // AudioEngine matched nothing, which is why volume edits on a playing
         // Video Cue used to do nothing at all.
-        let audio_voice = state
-            .output_engine
+        let audio_voice = output_engine
             .video_audio_voice(p.voice_id)
             .unwrap_or(p.voice_id);
-        let _ = state.audio_engine.set_voice_gain(audio_voice, p.gain);
-        let _ = state.audio_engine.set_voice_pan(audio_voice, p.pan);
+        let _ = audio_engine.set_voice_gain(audio_voice, p.gain);
+        let _ = audio_engine.set_voice_pan(audio_voice, p.pan);
         let matrix = p
             .level_matrix
             .as_ref()
             .and_then(|spec| crate::cue::audio_cue::build_level_matrix(spec, &live_patch_channels));
-        let _ = state
-            .audio_engine
+        let _ = audio_engine
             .set_voice_level_matrix(audio_voice, matrix.as_ref());
+        if let Some((_start_frame, end_frame, loop_count, rate)) = live_trim_spec {
+            // Keep the currently playing pass anchored to its active start frame so
+            // editing Start Time mid-playback takes effect on the next GO instead of
+            // causing an audible skip on air; end_time_ms, loop_count, and rate apply live.
+            let live_start_frame = audio_engine.voice_start_frame(audio_voice).unwrap_or(0);
+            let _ = audio_engine
+                .set_voice_trim(audio_voice, live_start_frame, end_frame, loop_count, rate);
+        }
     }
     if let Some((voice_id, geometry, layer_style)) = live_visual {
         if let Some(geometry) = geometry {
-            state.output_engine.apply_geometry(voice_id, &geometry);
+            output_engine.apply_geometry(voice_id, &geometry);
         }
         if let Some(style) = layer_style {
-            state.output_engine.set_layer_props(voice_id, &style);
+            output_engine.set_layer_props(voice_id, &style);
         }
     }
     Ok(true)
@@ -914,7 +1070,7 @@ pub fn get_normalize_db(
 /// (the rebuilt cue reports Standby, so the transport skips it).  Uses the
 /// soft stop so the operator hears the normal fade-out; the engine completes
 /// the fade autonomously after the cue object is replaced.
-pub(super) fn stop_if_live(cue: &mut dyn Cue, state: &AppState, stop_fade_ms: u32) {
+pub(crate) fn stop_if_live(cue: &mut dyn Cue, state: &AppState, stop_fade_ms: u32) {
     if cue.is_running() || cue.is_paused() {
         let context = super::transport_cmds::make_context(state, stop_fade_ms);
         let _ = cue.stop(&context);
@@ -927,19 +1083,585 @@ pub(super) fn stop_if_live(cue: &mut dyn Cue, state: &AppState, stop_fade_ms: u3
 /// file (start time past EOF = silent audio; ab-loop segments past the end
 /// = video looping with Loop unchecked).  The cached duration is cleared
 /// too so a stale length never outlives the file it measured.
-fn set_file_path_resetting_clip(json: &mut serde_json::Value, file_path: &str) {
+pub(crate) fn set_file_path_resetting_clip(json: &mut serde_json::Value, file_path: &str) {
     let Some(obj) = json.as_object_mut() else { return };
     let changed = obj.get("file_path").and_then(|v| v.as_str()) != Some(file_path);
     obj.insert("file_path".to_string(), serde_json::json!(file_path));
     if changed {
         obj.insert("start_time_ms".to_string(), serde_json::Value::Null);
         obj.insert("end_time_ms".to_string(), serde_json::Value::Null);
+        obj.insert("playhead_time_ms".to_string(), serde_json::Value::Null);
         obj.insert(
             "slices".to_string(),
             serde_json::json!({ "markers": [], "play_counts": [1] }),
         );
         obj.insert("cached_duration_ms".to_string(), serde_json::Value::Null);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded background preload pool (set_audio_file)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreloadEvent {
+    WorkspaceModified,
+    HealthChanged,
+    CueLoadError { cue_id: Uuid, error: String },
+}
+
+type PreloadEmitter = Arc<dyn Fn(PreloadEvent) + Send + Sync>;
+type DecodeFn = Arc<dyn Fn(&Path) -> Result<(Vec<f32>, u16, u32), String> + Send + Sync>;
+
+struct PreloadWaiter {
+    cue_id: Uuid,
+    gen: u64,
+    workspace: Arc<Mutex<crate::show::Workspace>>,
+    loading_cues: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+    emitter: PreloadEmitter,
+}
+
+struct CachedAudioEntry {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    samples: std::sync::Weak<Vec<f32>>,
+    channels: u16,
+    sample_rate: u32,
+    duration: std::time::Duration,
+}
+
+#[derive(Default)]
+struct PreloadState {
+    in_flight: std::collections::HashMap<std::path::PathBuf, Vec<PreloadWaiter>>,
+    latest_gen: std::collections::HashMap<Uuid, u64>,
+    cache: std::collections::HashMap<std::path::PathBuf, CachedAudioEntry>,
+    dirty_emitter: Option<PreloadEmitter>,
+    last_workspace_emit: Option<std::time::Instant>,
+}
+
+struct PreloadShared {
+    state: std::sync::Mutex<PreloadState>,
+    coalesce_cv: std::sync::Condvar,
+    shutdown: std::sync::atomic::AtomicBool,
+}
+
+impl PreloadShared {
+    fn is_current(&self, cue_id: Uuid, gen: u64) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.latest_gen.get(&cue_id).copied() == Some(gen))
+            .unwrap_or(false)
+    }
+}
+
+struct PreloadPool {
+    tx: Option<crossbeam_channel::Sender<std::path::PathBuf>>,
+    shared: Arc<PreloadShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    coalescer: Option<std::thread::JoinHandle<()>>,
+}
+
+static PRELOAD_POOL: std::sync::OnceLock<PreloadPool> = std::sync::OnceLock::new();
+
+fn global_preload_pool() -> &'static PreloadPool {
+    PRELOAD_POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let workers = cpus.saturating_sub(1).clamp(1, 4);
+        PreloadPool::new(
+            workers,
+            Arc::new(|path| {
+                crate::cue::audio_cue::AudioCue::decode_file(path).map_err(|e| e.to_string())
+            }),
+        )
+    })
+}
+
+fn tauri_preload_emitter(app_handle: tauri::AppHandle) -> PreloadEmitter {
+    Arc::new(move |ev| match ev {
+        PreloadEvent::WorkspaceModified => {
+            let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
+        }
+        PreloadEvent::HealthChanged => {
+            let _ = app_handle.emit("health-changed", ());
+        }
+        PreloadEvent::CueLoadError { cue_id, error } => {
+            let _ = app_handle.emit(
+                "cue-load-error",
+                serde_json::json!({
+                    "cue_id": cue_id.to_string(),
+                    "error": error,
+                }),
+            );
+        }
+    })
+}
+
+fn file_meta_key(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+struct DecodedAudioPayload {
+    samples: Arc<Vec<f32>>,
+    channels: u16,
+    sample_rate: u32,
+    duration: std::time::Duration,
+}
+
+fn apply_decoded_to_cue(
+    waiter: &PreloadWaiter,
+    shared: &PreloadShared,
+    file_path: &std::path::Path,
+    audio: &DecodedAudioPayload,
+) {
+    if !shared.is_current(waiter.cue_id, waiter.gen) {
+        return;
+    }
+
+    if let Ok(mut ws) = waiter.workspace.lock() {
+        'store: {
+            for cl in ws.cue_lists.iter_mut() {
+                if let Some(cue) = cl.get_mut_recursive(&waiter.cue_id) {
+                    if super::cue_file_path_still(cue, file_path) {
+                        cue.accept_preloaded_audio(
+                            Arc::clone(&audio.samples),
+                            audio.channels,
+                            audio.sample_rate,
+                            audio.duration,
+                        );
+                    }
+                    break 'store;
+                }
+            }
+        }
+    }
+
+    if !shared.is_current(waiter.cue_id, waiter.gen) {
+        return;
+    }
+
+    if let Ok(mut loading) = waiter.loading_cues.lock() {
+        loading.remove(&waiter.cue_id);
+    }
+
+    let prev_seq = crate::health::SEQ.load(Ordering::Relaxed);
+    super::clear_decode_failure(waiter.cue_id);
+    if crate::health::SEQ.load(Ordering::Relaxed) != prev_seq {
+        (waiter.emitter)(PreloadEvent::HealthChanged);
+    }
+}
+
+fn schedule_workspace_emit(
+    shared: &PreloadShared,
+    emitter: PreloadEmitter,
+    pool_now_idle: bool,
+) {
+    const COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    let emit_now = {
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let interval_elapsed = state
+            .last_workspace_emit
+            .is_none_or(|t| now.duration_since(t) >= COALESCE_INTERVAL);
+        if pool_now_idle || interval_elapsed {
+            state.last_workspace_emit = Some(now);
+            state.dirty_emitter = None;
+            true
+        } else {
+            state.dirty_emitter = Some(emitter.clone());
+            shared.coalesce_cv.notify_one();
+            false
+        }
+    };
+    if emit_now {
+        emitter(PreloadEvent::WorkspaceModified);
+    }
+}
+
+impl PreloadPool {
+    fn new(worker_count: usize, decode_fn: DecodeFn) -> Self {
+        let worker_count = worker_count.clamp(1, 4);
+        let (tx, rx) = crossbeam_channel::unbounded::<std::path::PathBuf>();
+        let shared = Arc::new(PreloadShared {
+            state: std::sync::Mutex::new(PreloadState::default()),
+            coalesce_cv: std::sync::Condvar::new(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let rx = rx.clone();
+            let shared = Arc::clone(&shared);
+            let decode_fn = Arc::clone(&decode_fn);
+            let handle = std::thread::Builder::new()
+                .name("inkue-preload".into())
+                .spawn(move || {
+                    // Run at below-normal OS priority so decoding never starves the
+                    // audio callback thread or causes fan spin-up on the host machine.
+                    #[cfg(windows)]
+                    // SAFETY: only changes the scheduling priority of this thread.
+                    unsafe {
+                        use std::os::raw::c_void;
+                        extern "system" {
+                            fn GetCurrentThread() -> *mut c_void;
+                            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+                        }
+                        SetThreadPriority(GetCurrentThread(), -1); // THREAD_PRIORITY_BELOW_NORMAL
+                    }
+
+                    while let Ok(file_path) = rx.recv() {
+                        // Skip decoding if all waiters were cancelled or superseded
+                        // before this worker picked up the path.
+                        let active_check = {
+                            let Ok(mut state) = shared.state.lock() else {
+                                continue;
+                            };
+                            let has_current = state
+                                .in_flight
+                                .get(&file_path)
+                                .map(|ws| {
+                                    ws.iter().any(|w| {
+                                        state.latest_gen.get(&w.cue_id).copied() == Some(w.gen)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if !has_current {
+                                let removed = state.in_flight.remove(&file_path);
+                                let now_idle = state.in_flight.is_empty();
+                                let fallback_em = removed
+                                    .and_then(|mut ws| ws.pop().map(|w| w.emitter))
+                                    .or_else(|| state.dirty_emitter.take());
+                                Err((now_idle, fallback_em))
+                            } else {
+                                Ok(())
+                            }
+                        };
+
+                        if let Err((now_idle, fallback_em)) = active_check {
+                            if now_idle {
+                                if let Some(em) = fallback_em {
+                                    schedule_workspace_emit(&shared, em, true);
+                                }
+                            }
+                            continue;
+                        }
+
+                        let decoded = (decode_fn)(&file_path);
+                        let meta = file_meta_key(&file_path);
+
+                        let (current_waiters, pool_now_idle) = {
+                            let Ok(mut state) = shared.state.lock() else {
+                                continue;
+                            };
+                            let waiters = state.in_flight.remove(&file_path).unwrap_or_default();
+                            let current: Vec<PreloadWaiter> = waiters
+                                .into_iter()
+                                .filter(|w| {
+                                    state.latest_gen.get(&w.cue_id).copied() == Some(w.gen)
+                                })
+                                .collect();
+                            let pool_now_idle = state.in_flight.is_empty();
+                            (current, pool_now_idle)
+                        };
+
+                        let last_emitter = current_waiters.last().map(|w| Arc::clone(&w.emitter));
+
+                        match decoded {
+                            Ok((samples, channels, sample_rate)) => {
+                                let duration = std::time::Duration::from_secs_f64(
+                                    samples.len() as f64
+                                        / channels.max(1) as f64
+                                        / sample_rate.max(1) as f64,
+                                );
+                                let samples = Arc::new(samples);
+
+                                if let Some((len, modified)) = meta {
+                                    if let Ok(mut state) = shared.state.lock() {
+                                        state.cache.retain(|_, v| v.samples.strong_count() > 0);
+                                        state.cache.insert(
+                                            file_path.clone(),
+                                            CachedAudioEntry {
+                                                len,
+                                                modified,
+                                                samples: Arc::downgrade(&samples),
+                                                channels,
+                                                sample_rate,
+                                                duration,
+                                            },
+                                        );
+                                    }
+                                }
+
+                                let audio = DecodedAudioPayload {
+                                    samples: Arc::clone(&samples),
+                                    channels,
+                                    sample_rate,
+                                    duration,
+                                };
+                                for w in &current_waiters {
+                                    apply_decoded_to_cue(w, &shared, &file_path, &audio);
+                                }
+                            }
+                            Err(e) => {
+                                let file_name = file_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("audio file");
+                                let err_msg = format!("{file_name}: {e}");
+                                log::warn!(
+                                    "Background preload failed for {:?}: {e}",
+                                    file_path
+                                );
+                                for w in &current_waiters {
+                                    if !shared.is_current(w.cue_id, w.gen) {
+                                        continue;
+                                    }
+                                    if let Ok(mut loading) = w.loading_cues.lock() {
+                                        loading.remove(&w.cue_id);
+                                    }
+                                    let prev_seq = crate::health::SEQ.load(Ordering::Relaxed);
+                                    super::surface_decode_failure(w.cue_id, &file_path);
+                                    if crate::health::SEQ.load(Ordering::Relaxed) != prev_seq {
+                                        (w.emitter)(PreloadEvent::HealthChanged);
+                                    }
+                                    (w.emitter)(PreloadEvent::CueLoadError {
+                                        cue_id: w.cue_id,
+                                        error: err_msg.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        if let Some(em) = last_emitter {
+                            schedule_workspace_emit(&shared, em, pool_now_idle);
+                        } else if pool_now_idle {
+                            let pending = shared
+                                .state
+                                .lock()
+                                .ok()
+                                .and_then(|mut s| s.dirty_emitter.take());
+                            if let Some(em) = pending {
+                                schedule_workspace_emit(&shared, em, true);
+                            }
+                        }
+                    }
+                })
+                .expect("Failed to spawn preload worker");
+            workers.push(handle);
+        }
+
+        let coalescer_shared = Arc::clone(&shared);
+        let coalescer = std::thread::Builder::new()
+            .name("inkue-preload-coalesce".into())
+            .spawn(move || {
+                const COALESCE_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(250);
+                let Ok(mut state) = coalescer_shared.state.lock() else {
+                    return;
+                };
+                loop {
+                    if coalescer_shared.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if state.dirty_emitter.is_none() {
+                        state = match coalescer_shared.coalesce_cv.wait(state) {
+                            Ok(s) => s,
+                            Err(p) => p.into_inner(),
+                        };
+                        continue;
+                    }
+                    let wait_dur = match state.last_workspace_emit {
+                        Some(last) => COALESCE_INTERVAL.saturating_sub(last.elapsed()),
+                        None => std::time::Duration::ZERO,
+                    };
+                    if !wait_dur.is_zero() {
+                        state = match coalescer_shared.coalesce_cv.wait_timeout(state, wait_dur) {
+                            Ok((s, _)) => s,
+                            Err(p) => p.into_inner().0,
+                        };
+                        continue;
+                    }
+                    if let Some(em) = state.dirty_emitter.take() {
+                        state.last_workspace_emit = Some(std::time::Instant::now());
+                        drop(state);
+                        em(PreloadEvent::WorkspaceModified);
+                        state = match coalescer_shared.state.lock() {
+                            Ok(s) => s,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                }
+            })
+            .expect("Failed to spawn preload coalescer");
+
+        Self {
+            tx: Some(tx),
+            shared,
+            workers,
+            coalescer: Some(coalescer),
+        }
+    }
+
+    fn cancel_cue(&self, cue_id: Uuid) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            let entry = state.latest_gen.entry(cue_id).or_insert(0);
+            *entry += 1;
+        }
+    }
+
+    fn enqueue(
+        &self,
+        cue_id: Uuid,
+        file_path: std::path::PathBuf,
+        workspace: Arc<Mutex<crate::show::Workspace>>,
+        loading_cues: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+        emitter: PreloadEmitter,
+    ) {
+        let meta = file_meta_key(&file_path);
+
+        let cache_hit = {
+            let Ok(mut state) = self.shared.state.lock() else {
+                return;
+            };
+            let gen = {
+                let entry = state.latest_gen.entry(cue_id).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+
+            state.cache.retain(|_, v| v.samples.strong_count() > 0);
+            if let (Some((len, modified)), Some(entry)) = (meta, state.cache.get(&file_path)) {
+                if entry.len == len && entry.modified == modified {
+                    if let Some(samples) = entry.samples.upgrade() {
+                        let pool_idle = state.in_flight.is_empty();
+                        Some((
+                            gen,
+                            samples,
+                            entry.channels,
+                            entry.sample_rate,
+                            entry.duration,
+                            pool_idle,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .map_or_else(
+                || {
+                    let waiter = PreloadWaiter {
+                        cue_id,
+                        gen,
+                        workspace: Arc::clone(&workspace),
+                        loading_cues: Arc::clone(&loading_cues),
+                        emitter: Arc::clone(&emitter),
+                    };
+                    if let Some(waiters) = state.in_flight.get_mut(&file_path) {
+                        waiters.push(waiter);
+                    } else {
+                        state.in_flight.insert(file_path.clone(), vec![waiter]);
+                        if let Some(tx) = &self.tx {
+                            let _ = tx.send(file_path.clone());
+                        }
+                    }
+                    None
+                },
+                Some,
+            )
+        };
+
+        if let Some((gen, samples, channels, sample_rate, duration, pool_idle)) = cache_hit {
+            let waiter = PreloadWaiter {
+                cue_id,
+                gen,
+                workspace,
+                loading_cues,
+                emitter: Arc::clone(&emitter),
+            };
+            let audio = DecodedAudioPayload {
+                samples,
+                channels,
+                sample_rate,
+                duration,
+            };
+            apply_decoded_to_cue(&waiter, &self.shared, &file_path, &audio);
+            schedule_workspace_emit(&self.shared, emitter, pool_idle);
+        }
+    }
+}
+
+impl Drop for PreloadPool {
+    fn drop(&mut self) {
+        self.tx.take();
+        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.shared.coalesce_cv.notify_all();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+        if let Some(h) = self.coalescer.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn collect_cue_ids_recursive(cue: &dyn Cue, out: &mut Vec<Uuid>) {
+    out.push(cue.id());
+    if let Some(children) = cue.child_cues() {
+        for child in children {
+            collect_cue_ids_recursive(child.as_ref(), out);
+        }
+    }
+}
+
+fn cleanup_removed_cues(
+    ids: &[Uuid],
+    loading_cues: &Arc<Mutex<std::collections::HashSet<Uuid>>>,
+) -> bool {
+    let prev_seq = crate::health::SEQ.load(Ordering::Relaxed);
+    if let Some(pool) = PRELOAD_POOL.get() {
+        for &id in ids {
+            pool.cancel_cue(id);
+        }
+    }
+    if let Ok(mut loading) = loading_cues.lock() {
+        for &id in ids {
+            loading.remove(&id);
+        }
+    }
+    for &id in ids {
+        super::clear_decode_failure(id);
+    }
+    crate::health::SEQ.load(Ordering::Relaxed) != prev_seq
+}
+
+/// Enqueue an audio file for background decoding and attachment to `cue_id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn enqueue_audio_preload(
+    cue_id: Uuid,
+    file_path: std::path::PathBuf,
+    workspace: Arc<Mutex<crate::show::Workspace>>,
+    loading_cues: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+    app_handle: tauri::AppHandle,
+) {
+    if let Ok(mut loading) = loading_cues.lock() {
+        loading.insert(cue_id);
+    }
+    global_preload_pool().enqueue(
+        cue_id,
+        file_path,
+        workspace,
+        loading_cues,
+        tauri_preload_emitter(app_handle),
+    );
 }
 
 /// Set the file path of an audio cue.
@@ -984,84 +1706,14 @@ pub fn set_audio_file(
     // Notify the frontend: filename appears in Target column, loading indicator shows.
     let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
 
-    // Spawn a background thread to decode the audio file and push the result
-    // back via accept_preloaded_audio.  The workspace mutex is only held for
-    // the brief moment needed to store the decoded samples — never during I/O.
-    let workspace = state.workspace.clone();
-    let loading_cues = state.loading_cues.clone();
-    let app_handle2 = app_handle.clone();
     let file_path_buf = std::path::PathBuf::from(file_path);
-
-    std::thread::Builder::new()
-        .name("inkue-preload".into())
-        .spawn(move || {
-            // Run at below-normal OS priority so decoding never starves the
-            // audio callback thread or causes fan spin-up on the host machine.
-            // The decode is I/O + CPU bound; at BELOW_NORMAL it finishes in the
-            // same wall-clock time when the system is otherwise idle, but yields
-            // automatically under load.
-            #[cfg(windows)]
-            // SAFETY: only changes the scheduling priority of this thread.
-            unsafe {
-                use std::os::raw::c_void;
-                extern "system" {
-                    fn GetCurrentThread() -> *mut c_void;
-                    fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
-                }
-                SetThreadPriority(GetCurrentThread(), -1); // THREAD_PRIORITY_BELOW_NORMAL
-            }
-
-            match crate::cue::audio_cue::AudioCue::decode_file(&file_path_buf) {
-                Ok((samples, channels, sample_rate)) => {
-                    let duration = std::time::Duration::from_secs_f64(
-                        samples.len() as f64 / channels as f64 / sample_rate as f64,
-                    );
-                    let samples = std::sync::Arc::new(samples);
-                    // Brief lock: store the decoded data in whichever list contains the cue.
-                    // We search all lists (not just the active one) because the user may
-                    // have switched cue lists while the background decode was running.
-                    if let Ok(mut ws) = workspace.lock() {
-                        'store: {
-                            for cl in ws.cue_lists.iter_mut() {
-                                if let Some(cue) = cl.get_mut_recursive(&id) {
-                                    // The operator may have picked yet another
-                                    // file for this cue while this decode was
-                                    // running — don't let a stale result win.
-                                    if super::cue_file_path_still(cue, &file_path_buf) {
-                                        cue.accept_preloaded_audio(
-                                            samples, channels, sample_rate, duration,
-                                        );
-                                    }
-                                    break 'store;
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(mut loading) = loading_cues.lock() {
-                        loading.remove(&id);
-                    }
-                    // Decoded fine — retire any prior decode-failure banner.
-                    super::clear_decode_failure(id);
-                    // Update duration column in the UI.
-                    let _ = app_handle2.emit("workspace-modified", serde_json::json!({}));
-                }
-                Err(e) => {
-                    if let Ok(mut loading) = loading_cues.lock() {
-                        loading.remove(&id);
-                    }
-                    log::warn!("Background preload failed for {:?}: {e}", file_path_buf);
-                    // Persistent banner (the event above is transient) so a cue
-                    // that will silently no-op at GO stays visible until fixed.
-                    super::surface_decode_failure(id, &file_path_buf);
-                    let _ = app_handle2.emit("workspace-modified", serde_json::json!({}));
-                    let _ = app_handle2.emit("cue-load-error", serde_json::json!({
-                        "cue_id": id.to_string(),
-                        "error": e.to_string(),
-                    }));
-                }
-            }
-        })
-        .expect("Failed to spawn preload thread");
+    global_preload_pool().enqueue(
+        id,
+        file_path_buf,
+        state.workspace.clone(),
+        state.loading_cues.clone(),
+        tauri_preload_emitter(app_handle),
+    );
 
     Ok(())
 }
@@ -1069,6 +1721,43 @@ pub fn set_audio_file(
 // ---------------------------------------------------------------------------
 // Waveform preview (plays a temporary voice without touching cue state)
 // ---------------------------------------------------------------------------
+
+/// Construct a preview [`Voice`] without applying any redundant sample-rate
+/// ratio to `voice.inner.rate()`.
+///
+/// [`AudioEngine::fill_buffer`](crate::engine::audio_engine) already scales
+/// the frame advance step by `voice.sample_rate / output_sample_rate`; keeping
+/// `voice.inner.rate()` at `1.0` preserves natural `1.0x` audition speed and
+/// pitch across mismatched file/device sample rates.
+pub(crate) fn build_preview_voice(
+    samples: Arc<Vec<f32>>,
+    channels: u16,
+    sample_rate: u32,
+    volume_db: f64,
+    pan: f32,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+) -> Voice {
+    let gain = crate::cue::types::db_to_linear(volume_db) as f32;
+    let voice = Voice::new(samples, channels, sample_rate, gain, pan);
+
+    // Apply start / end frame offsets.
+    if let Some(end) = end_ms {
+        let end_frame = (end as f64 / 1000.0 * sample_rate as f64) as u64;
+        voice.inner.set_end_frame_atomic(Some(end_frame));
+        // SAFETY: written once before play_voice(); no RT thread has the voice yet.
+        unsafe {
+            *voice.inner.end_frame.get() = Some(end_frame);
+        }
+    }
+    if let Some(start) = start_ms {
+        let start_frame = (start as f64 / 1000.0 * sample_rate as f64) as u64;
+        voice.inner.set_start_frame(start_frame);
+        voice.frame_pos.store(start_frame, Ordering::Relaxed);
+    }
+
+    voice
+}
 
 /// Start a preview playback of a cue's audio between `start_ms` and `end_ms`.
 ///
@@ -1084,8 +1773,19 @@ pub fn preview_cue(
 ) -> Result<String, String> {
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
 
-    // Brief lock: clone the decoded audio Arc and grab volume/pan.
-    let (samples, channels, sample_rate, volume_db, pan) = {
+    // Brief lock: clone the decoded audio Arc and grab volume/pan/trim/loop/rate.
+    let (
+        samples,
+        channels,
+        sample_rate,
+        volume_db,
+        pan,
+        cue_start_ms,
+        cue_end_ms,
+        cue_playhead_ms,
+        loop_count,
+        rate,
+    ) = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
         let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
         let cue = cue_list.get_recursive(&id).ok_or("Cue not found")?;
@@ -1095,29 +1795,46 @@ pub fn preview_cue(
         let json = cue.serialize();
         let volume_db = json.get("volume_db").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let pan = json.get("pan").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        (samples, channels, sample_rate, volume_db, pan)
+        let cue_start_ms = json.get("start_time_ms").and_then(|v| v.as_u64());
+        let cue_end_ms = json.get("end_time_ms").and_then(|v| v.as_u64());
+        let cue_playhead_ms = json.get("playhead_time_ms").and_then(|v| v.as_u64());
+        let loop_count = json.get("loop_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let rate = json.get("rate").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        (
+            samples,
+            channels,
+            sample_rate,
+            volume_db,
+            pan,
+            cue_start_ms,
+            cue_end_ms,
+            cue_playhead_ms,
+            loop_count,
+            rate,
+        )
         // workspace lock released here
     };
 
-    let gain = crate::cue::types::db_to_linear(volume_db) as f32;
-    let voice = Voice::new(samples, channels, sample_rate, gain, pan);
+    let eff_start_ms = start_ms.or(cue_playhead_ms).or(cue_start_ms);
+    let eff_end_ms = end_ms.or(cue_end_ms);
 
-    // Compensate for any sample-rate mismatch between the audio file and the
-    // output device so the preview plays at the correct speed and pitch.
-    let device_sr = state.audio_engine.sample_rate();
-    if device_sr > 0 && sample_rate != device_sr {
-        voice.inner.set_rate(sample_rate as f32 / device_sr as f32);
-    }
-
-    // Apply start / end frame offsets.
-    if let Some(end) = end_ms {
-        let end_frame = (end as f64 / 1000.0 * sample_rate as f64) as u64;
-        // SAFETY: written once before play_voice(); no RT thread has the voice yet.
-        unsafe { *voice.inner.end_frame.get() = Some(end_frame); }
-    }
-    if let Some(start) = start_ms {
-        let start_frame = (start as f64 / 1000.0 * sample_rate as f64) as u64;
-        voice.frame_pos.store(start_frame, Ordering::Relaxed);
+    let voice = build_preview_voice(
+        samples,
+        channels,
+        sample_rate,
+        volume_db,
+        pan,
+        eff_start_ms,
+        eff_end_ms,
+    );
+    let clip_start_frame = cue_start_ms
+        .or(start_ms)
+        .map(|s| (s as f64 / 1000.0 * sample_rate as f64) as u64)
+        .unwrap_or(0);
+    voice.inner.set_start_frame(clip_start_frame);
+    voice.inner.loops_remaining.store(loop_count, Ordering::Relaxed);
+    if rate.is_finite() && rate > 0.0 {
+        voice.inner.set_rate(rate);
     }
 
     let voice_id = state
@@ -1135,6 +1852,34 @@ pub fn stop_preview(voice_id: String, state: State<'_, AppState>) -> Result<(), 
     state
         .audio_engine
         .stop_voice(id, 0, FadeCurve::Linear)
+        .map_err(|e| e.to_string())
+}
+
+/// Return the current file playback position (ms) of an active voice (e.g. preview/audition),
+/// or `None` if the voice has finished or been stopped.
+#[tauri::command]
+pub fn get_voice_position(voice_id: String, state: State<'_, AppState>) -> Result<Option<u64>, String> {
+    let id: Uuid = voice_id.parse().map_err(|e: uuid::Error| e.to_string())?;
+    if !matches!(
+        state.audio_engine.voice_state(id),
+        Some(crate::engine::voice::VoiceState::Playing | crate::engine::voice::VoiceState::Paused)
+    ) {
+        return Ok(None);
+    }
+    Ok(state.audio_engine.voice_position_ms(id))
+}
+
+/// Seek an active preview voice to `position_ms` (file time in ms).
+#[tauri::command]
+pub fn seek_preview(
+    voice_id: String,
+    position_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let id: Uuid = voice_id.parse().map_err(|e: uuid::Error| e.to_string())?;
+    state
+        .audio_engine
+        .seek_voice_ms(id, position_ms)
         .map_err(|e| e.to_string())
 }
 
@@ -1735,5 +2480,426 @@ mod tests {
             assert!((p - 0.5).abs() < 1e-6);
             assert!((r - 0.5).abs() < 1e-4);
         }
+    }
+
+    fn make_test_workspace_with_audio_cues(
+        count: usize,
+    ) -> (std::sync::Arc<std::sync::Mutex<crate::show::Workspace>>, Vec<uuid::Uuid>) {
+        use crate::cue::audio_cue::AudioCue;
+        use crate::cue::traits::Cue;
+
+        let mut ws = crate::show::Workspace::new("Test");
+        let cl = ws.active_cue_list_mut().expect("active cue list");
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut cue = AudioCue::new();
+            cue.set_name(format!("Cue {i}"));
+            ids.push(cue.id());
+            cl.push(Box::new(cue));
+        }
+        (std::sync::Arc::new(std::sync::Mutex::new(ws)), ids)
+    }
+
+    fn set_cue_file_in_ws(
+        ws: &std::sync::Arc<std::sync::Mutex<crate::show::Workspace>>,
+        cue_id: uuid::Uuid,
+        path: &std::path::Path,
+    ) {
+        let mut ws = ws.lock().unwrap();
+        let cl = ws.active_cue_list_mut().unwrap();
+        let cue = cl.get_mut_recursive(&cue_id).unwrap();
+        let mut json = cue.serialize();
+        super::set_file_path_resetting_clip(&mut json, &path.to_string_lossy());
+        let reg = crate::cue::registry::CueRegistry::new();
+        let mut reg = reg;
+        reg.register(
+            crate::cue::types::CueType::Audio,
+            Box::new(crate::cue::audio_cue::AudioCueFactory),
+        );
+        let new_cue = reg.from_json(json).unwrap();
+        cl.replace_cue_recursive(&cue_id, new_cue);
+    }
+
+    #[test]
+    fn preload_pool_bounds_concurrency_to_worker_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let (ws, ids) = make_test_workspace_with_audio_cues(6);
+        let loading = Arc::new(Mutex::new(ids.iter().copied().collect::<std::collections::HashSet<_>>()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::<super::PreloadEvent>::new()));
+
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_seen);
+        let calls_c = Arc::clone(&decode_calls);
+        let pool = super::PreloadPool::new(
+            2,
+            Arc::new(move |_path| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                Ok((vec![0.25f32; 480 * 2], 2, 48_000))
+            }),
+        );
+
+        let events_c = Arc::clone(&events);
+        let emitter: super::PreloadEmitter = Arc::new(move |ev| {
+            events_c.lock().unwrap().push(ev);
+        });
+
+        for (i, &id) in ids.iter().enumerate() {
+            let p = std::path::PathBuf::from(format!("track_{i}.mp3"));
+            set_cue_file_in_ws(&ws, id, &p);
+            pool.enqueue(id, p, Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !loading.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(loading.lock().unwrap().is_empty(), "all 6 cues should finish loading");
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 6);
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 2,
+            "concurrency must stay <= 2 workers, saw {}",
+            max_seen.load(Ordering::SeqCst)
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(e, super::PreloadEvent::WorkspaceModified)),
+            "must emit at least one WorkspaceModified event"
+        );
+    }
+
+    #[test]
+    fn preload_pool_deduplicates_in_flight_and_sequential_identical_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "inkue_preload_dedup_{}.mp3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp_path, b"fake-mp3-metadata-check").unwrap();
+
+        let (ws, ids) = make_test_workspace_with_audio_cues(3);
+        for &id in &ids {
+            set_cue_file_in_ws(&ws, id, &tmp_path);
+        }
+
+        let loading = Arc::new(Mutex::new(ids.iter().copied().collect::<std::collections::HashSet<_>>()));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+
+        let calls_c = Arc::clone(&decode_calls);
+        let pool = super::PreloadPool::new(
+            2,
+            Arc::new(move |_path| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                let _ = gate_rx.lock().unwrap().recv();
+                Ok((vec![0.5f32; 1024 * 2], 2, 44_100))
+            }),
+        );
+
+        let emitter: super::PreloadEmitter = Arc::new(|_| {});
+        // Enqueue cue 0 and cue 1 concurrently for the same path -> must dedup in-flight.
+        pool.enqueue(ids[0], tmp_path.clone(), Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+        pool.enqueue(ids[1], tmp_path.clone(), Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+        gate_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while {
+            let l = loading.lock().unwrap();
+            l.contains(&ids[0]) || l.contains(&ids[1])
+        } && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Enqueue cue 2 sequentially after the first decode completed -> Weak cache hit!
+        pool.enqueue(ids[2], tmp_path.clone(), Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+
+        while !loading.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(loading.lock().unwrap().is_empty());
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1, "identical path must decode only once");
+
+        let ws_guard = ws.lock().unwrap();
+        let cl = ws_guard.active_cue_list().unwrap();
+        let a0 = cl.get_recursive(&ids[0]).unwrap().extract_decoded_audio().unwrap().0;
+        let a1 = cl.get_recursive(&ids[1]).unwrap().extract_decoded_audio().unwrap().0;
+        let a2 = cl.get_recursive(&ids[2]).unwrap().extract_decoded_audio().unwrap().0;
+        assert!(Arc::ptr_eq(&a0, &a1), "in-flight waiters must share one Arc");
+        assert!(Arc::ptr_eq(&a0, &a2), "sequential drop must reuse Weak cached Arc");
+
+        drop(ws_guard);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn preload_pool_ignores_stale_completion_and_error_after_replacement() {
+        use std::sync::{Arc, Mutex};
+
+        let (ws, ids) = make_test_workspace_with_audio_cues(1);
+        let cue_id = ids[0];
+        let path_a = std::path::PathBuf::from("stale_a.mp3");
+        let path_b = std::path::PathBuf::from("fresh_b.mp3");
+        set_cue_file_in_ws(&ws, cue_id, &path_a);
+
+        let loading = Arc::new(Mutex::new([cue_id].into_iter().collect::<std::collections::HashSet<_>>()));
+        let events = Arc::new(Mutex::new(Vec::<super::PreloadEvent>::new()));
+        let (a_started_tx, a_started_rx) = std::sync::mpsc::channel::<()>();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel::<()>();
+        let a_release_rx = Arc::new(Mutex::new(a_release_rx));
+
+        let pool = super::PreloadPool::new(
+            2,
+            Arc::new(move |path| {
+                if path.ends_with("stale_a.mp3") {
+                    let _ = a_started_tx.send(());
+                    let _ = a_release_rx.lock().unwrap().recv();
+                    Err("corrupt stale_a".to_string())
+                } else {
+                    Ok((vec![0.75f32; 512 * 2], 2, 48_000))
+                }
+            }),
+        );
+
+        let events_c = Arc::clone(&events);
+        let emitter: super::PreloadEmitter = Arc::new(move |ev| {
+            events_c.lock().unwrap().push(ev);
+        });
+
+        pool.enqueue(cue_id, path_a, Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+        a_started_rx.recv().unwrap();
+
+        // Replace with path_b while path_a is mid-decode.
+        set_cue_file_in_ws(&ws, cue_id, &path_b);
+        pool.enqueue(cue_id, path_b, Arc::clone(&ws), Arc::clone(&loading), Arc::clone(&emitter));
+
+        // Wait for path_b to finish first, or release path_a after path_b is queued:
+        // let path_a finish with Err first while path_b is still running/finished.
+        a_release_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !loading.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(loading.lock().unwrap().is_empty());
+
+        let evs = events.lock().unwrap();
+        assert!(
+            !evs.iter().any(|e| matches!(e, super::PreloadEvent::CueLoadError { .. })),
+            "stale error from replaced path_a must NOT emit CueLoadError: {evs:?}"
+        );
+
+        let ws_guard = ws.lock().unwrap();
+        let cl = ws_guard.active_cue_list().unwrap();
+        let (samples, ch, sr, _) = cl
+            .get_recursive(&cue_id)
+            .unwrap()
+            .extract_decoded_audio()
+            .expect("path_b audio must be applied");
+        assert_eq!(ch, 2);
+        assert_eq!(sr, 48_000);
+        assert!((samples[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_voice_does_not_double_scale_44100_on_48000_offline_engine() {
+        use crate::engine::AudioEngine;
+        use std::sync::Arc;
+
+        // 2 seconds of 44.1 kHz stereo audio.
+        let src_sr = 44_100u32;
+        let out_sr = 48_000u32;
+        let samples = Arc::new(vec![0.4f32; src_sr as usize * 2 * 2]);
+        let voice = super::build_preview_voice(samples, 2, src_sr, 0.0, 0.0, None, None);
+
+        assert!(
+            (voice.inner.rate() - 1.0).abs() < 1e-6,
+            "preview voice must keep user rate 1.0 (no double-scaling), got {}",
+            voice.inner.rate()
+        );
+
+        let (engine, mut sink) = AudioEngine::new_offline(out_sr, 2, Some("main"));
+        let vid = engine.play_voice(voice).expect("play preview voice");
+
+        // Render 100 ms of output (4800 frames @ 48 kHz).
+        // At true 1.0x speed, source frame position should advance by ~4410 frames
+        // (whereas double-scaling would advance by 4410 * 44100/48000 ≈ 4051 frames).
+        let pcm = sink.render_frames(4_800);
+        assert!(pcm.iter().any(|s| s.abs() > 0.1), "preview must render non-silent audio");
+
+        let advanced = engine
+            .voice_fractional_frame_pos(vid)
+            .expect("voice still active or tracked");
+        assert!(
+            (advanced - 4_410.0).abs() <= 2.0,
+            "expected ~4410 source frames in 100ms at 1.0x speed, got {advanced:.2}"
+        );
+    }
+
+    #[test]
+    fn cleanup_removed_cues_clears_decode_alert_and_loading_state() {
+        use std::sync::{Arc, Mutex};
+
+        let id = uuid::Uuid::new_v4();
+        let loading = Arc::new(Mutex::new([id].into_iter().collect::<std::collections::HashSet<_>>()));
+        crate::commands::surface_decode_failure(id, std::path::Path::new("broken.mp3"));
+        let key = format!("cue-decode-{id}");
+        assert!(crate::health::snapshot().iter().any(|a| a.key == key));
+
+        let changed = super::cleanup_removed_cues(&[id], &loading);
+        assert!(changed, "clearing an active decode alert must report health changed");
+        assert!(!loading.lock().unwrap().contains(&id));
+        assert!(!crate::health::snapshot().iter().any(|a| a.key == key));
+    }
+
+    #[test]
+    fn summarise_audio_cue_start_time_and_playhead_time() {
+        use std::time::Duration;
+        use crate::cue::audio_cue::AudioCue;
+
+        let table = super::PatchTable { patches: &[], default_id: None };
+
+        // Unset start_time and playhead_time -> None (and omitted in JSON).
+        let unset = AudioCue::new();
+        let s_unset = super::summarise(&unset, None, &table);
+        assert_eq!(s_unset.start_time_ms, None);
+        assert_eq!(s_unset.playhead_time_ms, None);
+        let json_unset = serde_json::to_value(&s_unset).expect("serialize CueSummary");
+        assert!(json_unset.get("start_time_ms").is_none());
+        assert!(json_unset.get("playhead_time_ms").is_none());
+
+        // Explicit zero start_time -> Some(0).
+        let mut zero = AudioCue::new();
+        zero.start_time = Some(Duration::ZERO);
+        let s_zero = super::summarise(&zero, None, &table);
+        assert_eq!(s_zero.start_time_ms, Some(0));
+        assert_eq!(s_zero.playhead_time_ms, None);
+
+        // Trimmed start_time + standby playhead_time.
+        let mut trimmed = AudioCue::new();
+        trimmed.start_time = Some(Duration::from_millis(12_345));
+        trimmed.playhead_time = Some(Duration::from_millis(20_500));
+        let s_trimmed = super::summarise(&trimmed, None, &table);
+        assert_eq!(s_trimmed.start_time_ms, Some(12_345));
+        assert_eq!(s_trimmed.playhead_time_ms, Some(20_500));
+    }
+
+    #[test]
+    fn summarise_video_cue_start_time() {
+        use std::time::Duration;
+        use crate::cue::video_cue::VideoCue;
+
+        let table = super::PatchTable { patches: &[], default_id: None };
+
+        let unset = VideoCue::new();
+        let s_unset = super::summarise(&unset, None, &table);
+        assert_eq!(s_unset.start_time_ms, None);
+        assert_eq!(s_unset.playhead_time_ms, None);
+
+        let mut trimmed = VideoCue::new();
+        trimmed.start_time = Some(Duration::from_millis(5_432));
+        let s_trimmed = super::summarise(&trimmed, None, &table);
+        assert_eq!(s_trimmed.start_time_ms, Some(5_432));
+        assert_eq!(s_trimmed.playhead_time_ms, None);
+    }
+
+    #[test]
+    fn summarise_non_media_cues_have_no_start_time() {
+        use crate::cue::{
+            group_cue::GroupCue,
+            memo_cue::MemoCue,
+            midi_file_cue::MidiFileCue,
+            wait_cue::WaitCue,
+        };
+
+        let table = super::PatchTable { patches: &[], default_id: None };
+        let cues: Vec<Box<dyn crate::cue::traits::Cue>> = vec![
+            Box::new(GroupCue::new()),
+            Box::new(WaitCue::new()),
+            Box::new(MemoCue::new()),
+            Box::new(MidiFileCue::new()),
+        ];
+
+        for cue in &cues {
+            let summary = super::summarise(cue.as_ref(), None, &table);
+            assert_eq!(
+                summary.start_time_ms, None,
+                "{:?} must not report start_time_ms",
+                cue.cue_type()
+            );
+            assert_eq!(
+                summary.playhead_time_ms, None,
+                "{:?} must not report playhead_time_ms",
+                cue.cue_type()
+            );
+        }
+    }
+
+    #[test]
+    fn summarise_output_patch_id_and_name_variants() {
+        use crate::cue::{audio_cue::AudioCue, memo_cue::MemoCue};
+        use crate::engine::device_manager::OutputPatch;
+
+        let default_id = uuid::Uuid::new_v4();
+        let stage_id = uuid::Uuid::new_v4();
+        let missing_id = uuid::Uuid::new_v4();
+        let patches = vec![
+            OutputPatch {
+                id: default_id,
+                name: "Main LR".to_string(),
+                device_id: "dev-main".to_string(),
+                channels: vec![0, 1],
+                gain_db: 0.0,
+            },
+            OutputPatch {
+                id: stage_id,
+                name: "Stage Monitors".to_string(),
+                device_id: "dev-stage".to_string(),
+                channels: vec![2, 3],
+                gain_db: 0.0,
+            },
+        ];
+        let table = super::PatchTable {
+            patches: &patches,
+            default_id: Some(default_id),
+        };
+
+        // 1. Explicit patch assigned.
+        let mut explicit = AudioCue::new();
+        explicit.output_patch_id = Some(stage_id);
+        let s_explicit = super::summarise(&explicit, None, &table);
+        assert_eq!(s_explicit.output_patch_id.as_deref(), Some(stage_id.to_string().as_str()));
+        assert_eq!(s_explicit.output_patch_name.as_deref(), Some("Stage Monitors"));
+
+        // 2. Default patch (output_patch_id = None, falls back to workspace default name).
+        let default_cue = AudioCue::new();
+        let s_default = super::summarise(&default_cue, None, &table);
+        assert_eq!(s_default.output_patch_id, None);
+        assert_eq!(s_default.output_patch_name.as_deref(), Some("Main LR"));
+        let json_default = serde_json::to_value(&s_default).expect("serialize CueSummary");
+        assert!(json_default.get("output_patch_id").is_none());
+
+        // 3. Explicit patch UUID that is missing from workspace patch table.
+        let mut missing = AudioCue::new();
+        missing.output_patch_id = Some(missing_id);
+        let s_missing = super::summarise(&missing, None, &table);
+        assert_eq!(s_missing.output_patch_id.as_deref(), Some(missing_id.to_string().as_str()));
+        assert_eq!(s_missing.output_patch_name.as_deref(), Some("(missing)"));
+
+        // 4. Non-audio cue has neither id nor name.
+        let memo = MemoCue::new();
+        let s_memo = super::summarise(&memo, None, &table);
+        assert_eq!(s_memo.output_patch_id, None);
+        assert_eq!(s_memo.output_patch_name, None);
     }
 }

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 export const TRIM_START_COLOR = "#60a5fa";
 export const TRIM_END_COLOR = "#fb923c";
 export const SLICE_MARKER_COLOR = "#facc15";
+export const PLAYHEAD_COLOR = "#22d3ee";
 
 /** Thin dashed vertical line marking a slice boundary. */
 export function drawSliceLine(
@@ -22,6 +23,32 @@ export function drawSliceLine(
   ctx.lineTo(x, height);
   ctx.stroke();
   ctx.setLineDash([]);
+}
+
+/** Bright vertical playhead cursor with top diamond/triangle flag. */
+export function drawPlayhead(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  height: number,
+  isPlaying?: boolean,
+) {
+  const color = isPlaying ? "#38bdf8" : "#e2e8f0";
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x, 0);
+  ctx.lineTo(x, height);
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x - 5, 0);
+  ctx.lineTo(x + 5, 0);
+  ctx.lineTo(x, 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
 }
 
 /** Repaint trigger that follows the element's on-screen width (panel resize,
@@ -92,6 +119,11 @@ export function TrimStrip({
   onExpand,
   dragPreview,
   sliceMarkersMs,
+  playheadMs,
+  isPlaying,
+  onSeekPlayhead,
+  trimmedDurationMs,
+  remainingMs,
 }: {
   durationMs: number;
   /** Committed start marker (ms); null = file start. */
@@ -113,24 +145,45 @@ export function TrimStrip({
   /** Slice boundaries (ms) drawn as read-only dashed yellow lines —
    *  edited in the clip editor dock, shown here for context. */
   sliceMarkersMs?: number[];
+  /** Current playhead position in file ms (0..durationMs). */
+  playheadMs?: number | null;
+  /** Whether audio/video is actively playing or auditioning. */
+  isPlaying?: boolean;
+  /** Called when the operator clicks or drags on the waveform body to move the playhead. */
+  onSeekPlayhead?: (ms: number) => void;
+  /** Overall trimmed play length (ms). */
+  trimmedDurationMs?: number | null;
+  /** Live remaining countdown (ms). */
+  remainingMs?: number | null;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const canvasWidth = useCanvasWidth(canvasRef);
-  const [dragging, setDragging] = useState<"start" | "end" | null>(null);
+  const [dragging, setDragging] = useState<"start" | "end" | "playhead" | null>(null);
   const [localStartMs, setLocalStartMs] = useState<number | null>(null);
   const [localEndMs, setLocalEndMs] = useState<number | null>(null);
+  const [localPlayheadMs, setLocalPlayheadMs] = useState<number | null>(null);
   /** Cursor position during a drag, relative to the canvas (CSS px). */
   const [cursor, setCursor] = useState<{ x: number; width: number } | null>(null);
 
   useEffect(() => {
     setLocalStartMs(null);
     setLocalEndMs(null);
+    setLocalPlayheadMs(null);
   }, [paintKey]);
+
+  useEffect(() => {
+    setLocalStartMs(null);
+  }, [startMs]);
+
+  useEffect(() => {
+    setLocalEndMs(null);
+  }, [endMs]);
 
   const effStartMs = localStartMs ?? startMs ?? 0;
   const effEndMs = localEndMs ?? endMs ?? durationMs;
+  const effPlayheadMs = localPlayheadMs ?? playheadMs ?? null;
 
-  // Repaint: background (delegated) then the trim markers, at devicePixelRatio
+  // Repaint: background (delegated) then the trim markers and playhead, at devicePixelRatio
   // so single-pixel detail stays crisp on scaled displays.
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -154,8 +207,13 @@ export function TrimStrip({
     }
     drawMarker(ctx, startX, height, TRIM_START_COLOR);
     drawMarker(ctx, endX, height, TRIM_END_COLOR);
+    if (effPlayheadMs != null && durationMs > 0) {
+      const clampedPh = Math.max(0, Math.min(effPlayheadMs, durationMs));
+      const phX = (clampedPh / durationMs) * W;
+      drawPlayhead(ctx, phX, height, isPlaying);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paint, paintKey, effStartMs, effEndMs, durationMs, height, canvasWidth,
+  }, [paint, paintKey, effStartMs, effEndMs, effPlayheadMs, isPlaying, durationMs, height, canvasWidth,
       (sliceMarkersMs ?? []).join(",")]);
 
   const xToMs = (clientX: number): number => {
@@ -173,12 +231,19 @@ export function TrimStrip({
     const W = rect.width;
     const sX = (effStartMs / durationMs) * W;
     const eX = (effEndMs / durationMs) * W;
-    if (Math.abs(x - sX) <= Math.abs(x - eX) && Math.abs(x - sX) < 14) {
+    if (Math.abs(x - sX) <= Math.abs(x - eX) && Math.abs(x - sX) < 12) {
       setDragging("start");
       setCursor({ x: sX, width: W });
-    } else if (Math.abs(x - eX) < 14) {
+    } else if (Math.abs(x - eX) < 12) {
       setDragging("end");
       setCursor({ x: eX, width: W });
+    } else if (onSeekPlayhead) {
+      const rawMs = xToMs(e.clientX);
+      const clampedMs = Math.max(effStartMs, Math.min(rawMs, effEndMs));
+      setDragging("playhead");
+      setLocalPlayheadMs(clampedMs);
+      setCursor({ x: (clampedMs / durationMs) * W, width: W });
+      onSeekPlayhead(clampedMs);
     }
   };
 
@@ -192,8 +257,12 @@ export function TrimStrip({
     });
     if (dragging === "start") {
       setLocalStartMs(Math.max(0, Math.min(ms, effEndMs - 50)));
-    } else {
+    } else if (dragging === "end") {
       setLocalEndMs(Math.min(durationMs, Math.max(ms, effStartMs + 50)));
+    } else if (dragging === "playhead" && onSeekPlayhead) {
+      const clampedMs = Math.max(effStartMs, Math.min(ms, effEndMs));
+      setLocalPlayheadMs(clampedMs);
+      onSeekPlayhead(clampedMs);
     }
   };
 
@@ -202,17 +271,37 @@ export function TrimStrip({
     if (!dragging) return;
     if (dragging === "start" && localStartMs !== null) {
       const ms = Math.round(localStartMs);
-      onCommitStart(ms <= 0 ? null : ms);
+      const next = ms <= 0 ? null : ms;
+      if (next === startMs) {
+        setLocalStartMs(null);
+      } else {
+        onCommitStart(next);
+      }
     } else if (dragging === "end" && localEndMs !== null) {
       const ms = Math.round(localEndMs);
-      onCommitEnd(ms >= durationMs ? null : ms);
+      const next = ms >= durationMs ? null : ms;
+      if (next === endMs) {
+        setLocalEndMs(null);
+      } else {
+        onCommitEnd(next);
+      }
+    } else if (dragging === "playhead") {
+      setLocalPlayheadMs(null);
     }
     setDragging(null);
   };
 
-  const draggedMs = dragging === "start" ? effStartMs : effEndMs;
+  const draggedMs =
+    dragging === "start"
+      ? effStartMs
+      : dragging === "end"
+        ? effEndMs
+        : effPlayheadMs ?? effStartMs;
 
   const fmtS = (ms: number) => (ms / 1000).toFixed(3);
+  const clipSpanMs = Math.max(0, effEndMs - effStartMs);
+  const playLenMs = trimmedDurationMs ?? clipSpanMs;
+  const isTrimmed = effStartMs > 0 || (durationMs > 0 && effEndMs < durationMs);
 
   return (
     <div style={{ marginBottom: 16, position: "relative" }}>
@@ -241,11 +330,33 @@ export function TrimStrip({
           fontSize: 11,
           marginBottom: 4,
           color: "var(--wc-text-secondary)",
+          fontVariantNumeric: "tabular-nums",
+          gap: 6,
+          flexWrap: "wrap",
         }}
       >
-        <span style={{ color: TRIM_START_COLOR }}>▶ {fmtS(effStartMs)}s</span>
-        <span>{centerLabel ?? (durationMs > 0 ? `${(durationMs / 1000).toFixed(2)}s` : "—")}</span>
-        <span style={{ color: TRIM_END_COLOR }}>■ {fmtS(effEndMs)}s</span>
+        <span style={{ color: TRIM_START_COLOR }} title="Trim Start">
+          ▶ {fmtS(effStartMs)}s
+        </span>
+        <span data-testid="trim-strip-len">
+          {centerLabel ??
+            (durationMs > 0
+              ? `Len: ${(playLenMs / 1000).toFixed(2)}s${isTrimmed ? ` (of ${(durationMs / 1000).toFixed(2)}s)` : ""}`
+              : "—")}
+        </span>
+        {effPlayheadMs != null && durationMs > 0 && (
+          <span
+            data-testid="trim-strip-playhead"
+            style={{ color: isPlaying ? PLAYHEAD_COLOR : "var(--wc-text)" }}
+            title="Playhead position & remaining countdown"
+          >
+            ⌚ {(effPlayheadMs / 1000).toFixed(2)}s
+            {remainingMs != null ? ` · -${(Math.max(0, remainingMs) / 1000).toFixed(2)}s` : ""}
+          </span>
+        )}
+        <span style={{ color: TRIM_END_COLOR }} title="Trim Stop">
+          ■ {fmtS(effEndMs)}s
+        </span>
         {onExpand && (
           <button
             onClick={onExpand}
@@ -272,7 +383,7 @@ export function TrimStrip({
           height,
           display: "block",
           borderRadius: 4,
-          cursor: dragging ? "ew-resize" : "default",
+          cursor: dragging ? "ew-resize" : onSeekPlayhead ? "pointer" : "default",
         }}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
@@ -287,7 +398,9 @@ export function TrimStrip({
           textAlign: "center",
         }}
       >
-        Drag blue (start) or orange (end) marker to trim
+        {onSeekPlayhead
+          ? "Click/drag waveform to move playhead · Drag blue (start) or orange (stop) marker to trim"
+          : "Drag blue (start) or orange (end) marker to trim"}
       </div>
     </div>
   );

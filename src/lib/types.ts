@@ -31,27 +31,27 @@ export const isCommandCueType = (t: CueType): t is CommandCueType =>
 export const CUE_TYPE_COLORS: Record<CueType, string> = {
   audio:    "#3b82f6",          // blue
   video:    "#a78bfa",
-  image:    "#86efac",
+  image:    "var(--wc-cue-green-soft)",
   stop:     "#ef4444",
   fade:     "#ec4899",
   wait:     "#fb923c",
-  group:    "#fde047",
+  group:    "var(--wc-cue-yellow)",
   midi:     "var(--wc-accent)", // the green audio used to be
-  midi_file: "#2dd4bf",         // teal — a MIDI cue, but one that has a length
+  midi_file: "var(--wc-cue-teal)", // teal — a MIDI cue, but one that has a length
   osc:      "#06b6d4",
-  light:    "#fbbf24",
-  mic:      "#22d3ee",          // cyan
+  light:    "var(--wc-cue-amber)",
+  mic:      "var(--wc-status-armed)", // cyan
   timecode: "#ff2d9c",          // hot pink
-  text:     "#e2e8f0",
-  memo:     "#e2e8f0",
-  camera:   "#34d399",          // emerald
-  devamp:   "#facc15",          // amber — the "release the vamp" action
+  text:     "var(--wc-text-secondary)",
+  memo:     "var(--wc-text-secondary)",
+  camera:   "var(--wc-cue-emerald)", // emerald
+  devamp:   "var(--wc-cue-yellow)", // amber — the "release the vamp" action
   // Command cues: one hue family so they read as a group in the cue list,
   // shaded by what they do — go, hold, restore, arm.
-  start:    "#4ade80",
-  resume:   "#4ade80",
-  pause:    "#facc15",
-  load:     "#eab308",
+  start:    "var(--wc-status-running)",
+  resume:   "var(--wc-status-running)",
+  pause:    "var(--wc-cue-yellow)",
+  load:     "var(--wc-cue-yellow)",
   reset:    "#38bdf8",
   goto:     "#0ea5e9",
   arm:      "#fb923c",
@@ -186,7 +186,7 @@ export type CueState = "standby" | "running" | "paused" | "completed";
 
 export type ContinueMode = "do_not_continue" | "auto_continue" | "auto_follow";
 
-export type CueColor =
+export type NamedCueColor =
   | "none"
   | "red"
   | "orange"
@@ -198,6 +198,8 @@ export type CueColor =
   | "pink"
   | "white"
   | "black";
+
+export type CueColor = NamedCueColor | `#${string}`;
 
 export type FadeCurve = "linear" | "s_curve" | "exponential";
 
@@ -240,8 +242,17 @@ export interface CueSummary {
   /** Output Patch name this cue plays through (explicit or workspace default).
    *  Absent for cue types with no audio output. */
   output_patch_name?: string;
+  /** Output Patch UUID explicitly assigned to this cue, or absent when using
+   *  the workspace default (or for cue types without audio output). */
+  output_patch_id?: string | null;
+  /** Audio/Video clip trim start offset in ms (absent for non-media cues or when unset). */
+  start_time_ms?: number | null;
+  /** Audio Cue standby playhead offset in ms when parked mid-clip. */
+  playhead_time_ms?: number | null;
   /** Duration of one loop iteration in ms (raw file duration, no loop multiplier). null for non-media cues. */
   file_duration_ms: number | null;
+  /** Duration of one trimmed playback pass in ms ((end - start) / rate, no loop multiplier). */
+  clip_duration_ms?: number | null;
   /** For Group cues: direct child cue summaries (recursive). */
   children?: CueSummary[];
   /** For Group cues: playback mode. */
@@ -280,6 +291,7 @@ export interface AudioCueData extends CueSummary {
   fade_out_curve: FadeCurve | null;
   start_time_ms: number | null;
   end_time_ms: number | null;
+  playhead_time_ms?: number | null;
   loop_count: number;
   output_patch_id: string | null;
   rate: number;
@@ -362,6 +374,7 @@ export interface VideoCueData extends CueSummary {
   video_fade_out_curve: FadeCurve | null;
   start_time_ms: number | null;
   end_time_ms: number | null;
+  playhead_time_ms?: number | null;
   loop_count: number;
   /** Video output to play on. null = the main output. */
   output_id: string | null;
@@ -917,6 +930,8 @@ export type TimerPosition = "center" | "top_left" | "top_right" | "bottom_left" 
 /** How a cue's colour tag is rendered in the Cue List. */
 export type CueColorStyle = "stripe" | "full_row";
 
+export type ThemePreference = "dark" | "navy" | "light_gray" | "light" | "system";
+
 export interface DisplayPreferences {
   /** Monitor index for the unified output surface. null = floating window. */
   output_screen: number | null;
@@ -936,10 +951,12 @@ export interface DisplayPreferences {
   timer_margin: number;
   /** When true (and show_output_timer is true), show timer as floating Win32 window instead of OSD overlay. */
   timer_floating: boolean;
-  /** UI colour theme: "dark", "light", or "system". */
-  theme: "dark" | "light" | "system";
+  /** UI colour theme: "dark", "navy", "light_gray", "light", or "system". */
+  theme: ThemePreference;
   /** How a cue's colour tag is rendered in the Cue List. */
   cue_color_style: CueColorStyle;
+  /** Opacity / intensity (0..1) for full-row cue background tinting. Default 0.25. */
+  cue_color_opacity: number;
   /** Projector-alignment transform of the main output. */
   output_transform?: OutputTransform;
   /** Video output that shows the on-output timer. null = the main output. */
@@ -984,9 +1001,10 @@ export interface TestPattern {
   path?: string;
 }
 
-export const DEFAULT_DISPLAY_PREFS: Pick<DisplayPreferences, "theme" | "cue_color_style"> = {
+export const DEFAULT_DISPLAY_PREFS: Pick<DisplayPreferences, "theme" | "cue_color_style" | "cue_color_opacity"> = {
   theme: "system",
-  cue_color_style: "stripe",
+  cue_color_style: "full_row",
+  cue_color_opacity: 0.25,
 };
 
 export interface AppPreferences {
@@ -1034,7 +1052,8 @@ export interface CueTimeUpdateEvent {
   cue_id: CueId;
   elapsed_ms: number;
   action_elapsed_ms: number;
-  remaining_ms: number;
+  remaining_ms: number | null;
+  media_pos_ms?: number | null;
 }
 
 /** One video output (a window on a screen). The main output comes first. */
@@ -1050,3 +1069,9 @@ export interface VideoOutputInfo {
 
 /** Id of the main output. */
 export const MAIN_OUTPUT_ID = "00000000-0000-0000-0000-000000000000";
+
+/** Local HTTP API & MCP Server status (Showtime Lock). */
+export interface McpServerConfig {
+  enabled: boolean;
+  port: number;
+}

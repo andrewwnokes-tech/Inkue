@@ -34,6 +34,8 @@ pub struct LogLine {
 
 static RING: OnceLock<Mutex<VecDeque<LogLine>>> = OnceLock::new();
 static FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+/// Verbose, working-directory-relative log for local debugging sessions.
+static DEBUG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 /// Bumped on every accepted record so the UI-emitter thread can fire an event
 /// only when there is genuinely something new (no idle event spam).
 pub static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +99,18 @@ impl Log for InkueLogger {
             }
         }
 
+        if let Some(m) = DEBUG_FILE.get() {
+            if let Ok(mut guard) = m.lock() {
+                if let Some(f) = guard.as_mut() {
+                    let _ = writeln!(
+                        f,
+                        "{} {:5} {} {}",
+                        line.ts, line.level, line.target, line.message
+                    );
+                }
+            }
+        }
+
         if let Some(r) = RING.get() {
             if let Ok(mut q) = r.lock() {
                 if q.len() >= RING_CAPACITY {
@@ -117,6 +131,13 @@ impl Log for InkueLogger {
                 }
             }
         }
+        if let Some(m) = DEBUG_FILE.get() {
+            if let Ok(mut g) = m.lock() {
+                if let Some(f) = g.as_mut() {
+                    let _ = f.flush();
+                }
+            }
+        }
     }
 }
 
@@ -125,15 +146,48 @@ pub fn init() {
     let level = match std::env::var("RUST_LOG").ok().as_deref() {
         Some(s) if s.contains("trace") => LevelFilter::Trace,
         Some(s) if s.contains("debug") => LevelFilter::Debug,
-        _ => LevelFilter::Info,
+        Some(s) if s.contains("info") => LevelFilter::Info,
+        _ => LevelFilter::Debug,
     };
 
     RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(RING_CAPACITY)));
     FILE.get_or_init(|| Mutex::new(open_log_file()));
+    DEBUG_FILE.get_or_init(|| Mutex::new(open_debug_log_file()));
 
     if log::set_boxed_logger(Box::new(InkueLogger { level })).is_ok() {
         log::set_max_level(level);
     }
+
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous_hook(info);
+        log::error!("[panic] {info}\n{}", std::backtrace::Backtrace::force_capture());
+    }));
+}
+
+/// Resolve the directory for `debug.log` at the repository root rather than
+/// `src-tauri/logs`, so `tauri dev` doesn't watch log writes as source changes.
+fn resolve_debug_log_dir(cwd: &std::path::Path) -> PathBuf {
+    let base = if cwd.file_name().is_some_and(|n| n == "src-tauri") {
+        cwd.parent().unwrap_or(cwd)
+    } else {
+        cwd
+    };
+    base.join("logs")
+}
+
+/// Open `./logs/debug.log` relative to the project root (or process working
+/// directory in packaged builds). This intentionally stays separate from the
+/// per-user, size-rotated operator log.
+fn open_debug_log_file() -> Option<File> {
+    let cwd = std::env::current_dir().ok()?;
+    let dir = resolve_debug_log_dir(&cwd);
+    std::fs::create_dir_all(&dir).ok()?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("debug.log"))
+        .ok()
 }
 
 /// Open the log file for appending, rotating it first if it is over the cap.
@@ -214,5 +268,19 @@ mod tests {
     fn other_deps_keep_warnings() {
         assert!(record_allowed("wgpu_core::device", Level::Warn, LevelFilter::Info));
         assert!(!record_allowed("wgpu_core::device", Level::Info, LevelFilter::Info));
+    }
+
+    #[test]
+    fn debug_log_resolves_above_src_tauri() {
+        let src_tauri = std::path::Path::new("/repo/Inkue/src-tauri");
+        assert_eq!(
+            resolve_debug_log_dir(src_tauri),
+            std::path::PathBuf::from("/repo/Inkue/logs")
+        );
+        let root = std::path::Path::new("/repo/Inkue");
+        assert_eq!(
+            resolve_debug_log_dir(root),
+            std::path::PathBuf::from("/repo/Inkue/logs")
+        );
     }
 }

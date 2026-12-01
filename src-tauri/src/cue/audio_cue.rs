@@ -66,6 +66,10 @@ pub struct AudioCue {
     pub start_time: Option<Duration>,
     /// Stop playback at this offset into the file.
     pub end_time: Option<Duration>,
+    /// Optional custom playhead start offset (within `[start_time, end_time)`),
+    /// set by clicking along the waveform in Standby for a custom start.
+    /// Loop wraps still return to `start_time`.
+    pub playhead_time: Option<Duration>,
     /// Number of extra loop repetitions (0 = play once, u32::MAX = infinite).
     pub loop_count: u32,
     /// Output patch to route through.
@@ -137,6 +141,7 @@ impl AudioCue {
             fade_out: None,
             start_time: None,
             end_time: None,
+            playhead_time: None,
             loop_count: 0,
             output_patch_id: None,
             rate: 1.0,
@@ -254,14 +259,30 @@ impl AudioCue {
         voice.inner.set_rate(self.rate as f32);
 
         // Apply start/end time markers (written before play_voice; no RT thread yet).
-        if let Some(end) = self.end_time {
-            let end_frame = (end.as_secs_f64() * self.decoded_sample_rate as f64) as u64;
+        let end_frame_opt = self
+            .end_time
+            .map(|end| (end.as_secs_f64() * self.decoded_sample_rate as f64) as u64);
+        if let Some(end_frame) = end_frame_opt {
+            voice.inner.set_end_frame_atomic(Some(end_frame));
             // SAFETY: written once before play_voice(); RT thread has not started yet.
             unsafe { *voice.inner.end_frame.get() = Some(end_frame); }
         }
-        if let Some(start) = self.start_time {
-            let start_frame = (start.as_secs_f64() * self.decoded_sample_rate as f64) as u64;
-            voice.frame_pos.store(start_frame, std::sync::atomic::Ordering::Relaxed);
+        let start_frame = self
+            .start_time
+            .map(|start| (start.as_secs_f64() * self.decoded_sample_rate as f64) as u64)
+            .unwrap_or(0);
+        voice.inner.set_start_frame(start_frame);
+
+        let initial_time = self.playhead_time.or(self.start_time);
+        if let Some(init) = initial_time {
+            let mut init_frame = (init.as_secs_f64() * self.decoded_sample_rate as f64) as u64;
+            init_frame = init_frame.max(start_frame);
+            if let Some(ef) = end_frame_opt {
+                if init_frame >= ef {
+                    init_frame = start_frame;
+                }
+            }
+            voice.frame_pos.store(init_frame, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Slice program (QLab slices): resolved against the clip window in
@@ -433,6 +454,28 @@ impl Cue for AudioCue {
         self.decoded_channels = channels;
         self.decoded_sample_rate = sample_rate;
         self.cached_duration = Some(duration);
+        if !duration.is_zero() {
+            let min_win = duration.min(Duration::from_secs(1));
+            if let Some(end) = self.end_time {
+                self.end_time = Some(end.clamp(min_win, duration));
+            }
+            let eff_end = self.end_time.unwrap_or(duration);
+            if let Some(start) = self.start_time {
+                let max_start = eff_end.saturating_sub(min_win);
+                if start > max_start {
+                    self.start_time = Some(max_start);
+                }
+            }
+            if let Some(ph) = self.playhead_time {
+                let eff_start = self.start_time.unwrap_or(Duration::ZERO);
+                let clamped_ph = ph.clamp(eff_start, eff_end);
+                self.playhead_time = if clamped_ph <= eff_start {
+                    None
+                } else {
+                    Some(clamped_ph)
+                };
+            }
+        }
     }
 
     fn go(&mut self, context: &CueContext) -> Result<()> {
@@ -529,7 +572,15 @@ impl Cue for AudioCue {
         }
         if let Some(vid) = self.active_voice_id {
             let start_ms = self.start_time.unwrap_or(Duration::ZERO).as_millis() as u64;
-            let target_ms = start_ms + position_ms;
+            let rate = if self.rate > 0.0 { self.rate } else { 1.0 };
+            let media_offset_ms = (position_ms as f64 * rate).round() as u64;
+            let mut target_ms = start_ms + media_offset_ms;
+            if let Some(end) = self.end_time {
+                let end_ms = end.as_millis() as u64;
+                if end_ms > start_ms {
+                    target_ms = target_ms.min(end_ms.saturating_sub(1));
+                }
+            }
             let frame_pos = target_ms * self.decoded_sample_rate as u64 / 1000;
             let _ = ctx.audio_engine.seek_voice(vid, frame_pos);
         }
@@ -612,19 +663,39 @@ impl Cue for AudioCue {
         if self.loop_count == u32::MAX {
             return None;
         }
-        self.cached_duration.map(|d| {
-            // Adjust for start/end markers.
-            let start = self.start_time.unwrap_or(Duration::ZERO);
-            let end = self.end_time.unwrap_or(d);
-            let base = end.saturating_sub(start);
-            // Adjust for playback rate: rate > 1.0 shortens effective duration.
-            let adjusted = if self.rate > 0.0 && (self.rate - 1.0).abs() > f64::EPSILON {
-                Duration::from_secs_f64(base.as_secs_f64() / self.rate)
+        self.cached_duration.and_then(|d| {
+            let start = self.start_time.unwrap_or(Duration::ZERO).min(d);
+            let end = self.end_time.unwrap_or(d).min(d).max(start);
+            let rate = if self.rate > 0.0 { self.rate } else { 1.0 };
+
+            if !self.slices.is_empty() {
+                let segs = self
+                    .slices
+                    .segments(start.as_millis() as u64, end.as_millis() as u64);
+                let mut total_ms = 0_u64;
+                for (s, e, count) in segs {
+                    if count == u32::MAX {
+                        return None;
+                    }
+                    total_ms = total_ms.saturating_add(e.saturating_sub(s).saturating_mul(count as u64));
+                }
+                let scaled_s = (total_ms as f64 / 1000.0) / rate;
+                return Some(Duration::from_secs_f64(scaled_s));
+            }
+
+            let loop_base = end.saturating_sub(start);
+            let first_start = self
+                .playhead_time
+                .filter(|&ph| ph > start && ph < end)
+                .unwrap_or(start);
+            let first_base = end.saturating_sub(first_start);
+            let total_base = first_base + loop_base * self.loop_count;
+            let adjusted = if (rate - 1.0).abs() > f64::EPSILON {
+                Duration::from_secs_f64(total_base.as_secs_f64() / rate)
             } else {
-                base
+                total_base
             };
-            // Multiply by total number of plays: initial play + loop_count repeats.
-            adjusted * (self.loop_count + 1)
+            Some(adjusted)
         })
     }
 
@@ -670,6 +741,27 @@ impl Cue for AudioCue {
 
     fn file_duration(&self) -> Option<Duration> {
         self.cached_duration
+    }
+
+    fn clip_duration(&self) -> Option<Duration> {
+        self.cached_duration.map(|d| {
+            let start = self.start_time.unwrap_or(Duration::ZERO).min(d);
+            let end = self.end_time.unwrap_or(d).min(d).max(start);
+            let base = end.saturating_sub(start);
+            if self.rate > 0.0 && (self.rate - 1.0).abs() > f64::EPSILON {
+                Duration::from_secs_f64(base.as_secs_f64() / self.rate)
+            } else {
+                base
+            }
+        })
+    }
+
+    fn start_time(&self) -> Option<Duration> {
+        self.start_time
+    }
+
+    fn playhead_time(&self) -> Option<Duration> {
+        self.playhead_time
     }
 
     fn media_file_path(&self) -> Option<&std::path::Path> {
@@ -756,6 +848,7 @@ impl Cue for AudioCue {
             "fade_out_curve": self.fade_out.as_ref().map(|f| f.curve),
             "start_time_ms": self.start_time.map(|d| d.as_millis() as u64),
             "end_time_ms": self.end_time.map(|d| d.as_millis() as u64),
+            "playhead_time_ms": self.playhead_time.map(|d| d.as_millis() as u64),
             "loop_count": self.loop_count,
             "output_patch_id": self.output_patch_id,
             "rate": self.rate,
@@ -835,6 +928,9 @@ impl CueFactory for AudioCueFactory {
         }
         if let Some(ms) = value.get("end_time_ms").and_then(|v| v.as_u64()) {
             cue.end_time = Some(Duration::from_millis(ms));
+        }
+        if let Some(ms) = value.get("playhead_time_ms").and_then(|v| v.as_u64()) {
+            cue.playhead_time = Some(Duration::from_millis(ms));
         }
         if let Some(lc) = value.get("loop_count").and_then(|v| v.as_u64()) {
             cue.loop_count = lc as u32;
@@ -1030,6 +1126,37 @@ mod tests {
         let cue = AudioCue::new();
         assert_eq!(cue.elapsed(), Duration::ZERO);
         assert_eq!(cue.action_elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn trimmed_duration_and_custom_playhead_offset() {
+        let mut cue = AudioCue::new();
+        cue.accept_preloaded_audio(
+            Arc::new(vec![0.0; 48_000 * 2]),
+            2,
+            48_000,
+            Duration::from_secs(60),
+        );
+        cue.start_time = Some(Duration::from_secs(10));
+        cue.end_time = Some(Duration::from_secs(25));
+        assert_eq!(cue.file_duration(), Some(Duration::from_secs(60)));
+        assert_eq!(cue.clip_duration(), Some(Duration::from_secs(15)));
+        assert_eq!(cue.duration(), Some(Duration::from_secs(15)));
+
+        // Finite loop: 2 extra loops = 3 passes of 15s = 45s.
+        cue.loop_count = 2;
+        assert_eq!(cue.clip_duration(), Some(Duration::from_secs(15)));
+        assert_eq!(cue.duration(), Some(Duration::from_secs(45)));
+
+        // Custom standby playhead parked at 18s: first pass is 7s (18s..25s), plus 2 loop passes of 15s = 37s.
+        cue.playhead_time = Some(Duration::from_secs(18));
+        assert_eq!(cue.duration(), Some(Duration::from_secs(37)));
+
+        // Serialize roundtrip preserves playhead_time_ms.
+        let json = cue.serialize();
+        assert_eq!(json["playhead_time_ms"], 18_000);
+        let restored = AudioCueFactory.from_json(json).unwrap();
+        assert_eq!(restored.serialize()["playhead_time_ms"], 18_000);
     }
 
     #[test]

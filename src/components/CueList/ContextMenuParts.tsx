@@ -18,7 +18,7 @@ interface ItemProps {
 
 export function CtxItem({ label, onClick, danger, color, checked, disabled, hint }: ItemProps) {
   const [hovered, setHovered] = useState(false);
-  const textColor = disabled ? "var(--wc-text-faint)" : danger ? "#ef4444" : "var(--wc-text)";
+  const textColor = disabled ? "var(--wc-text-faint)" : danger ? "var(--wc-status-danger)" : "var(--wc-text)";
   return (
     <button
       disabled={disabled}
@@ -169,5 +169,5 @@ export const menuPanelStyle: React.CSSProperties = {
   border: "1px solid var(--wc-border-strong)",
   borderRadius: 6,
   padding: "4px 0",
-  boxShadow: "0 4px 16px rgba(0,0,0,0.6)",
+  boxShadow: "var(--wc-shadow-menu)",
 };

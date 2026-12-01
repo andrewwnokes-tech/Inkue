@@ -6,7 +6,7 @@
 // field, so a new cue type joins the right edits without touching this file.
 
 import type { CueEdit, CueProperties } from "./commands";
-import type { BlendMode, ContinueMode, CueColor, CueType, LayerStyle } from "./types";
+import type { BlendMode, ContinueMode, CueColor, CueSummary, CueType, LayerStyle } from "./types";
 import { DEFAULT_LAYER_STYLE, PLAY_COUNT_INFINITE } from "./types";
 
 /** A cue as `get_cue` returns it: its full serialised form. */
@@ -177,4 +177,81 @@ function clamp(value: number, min: number, max: number): number {
 
 function wholeMs(ms: number): number {
   return Math.max(0, Math.round(ms));
+}
+
+// ---------------------------------------------------------------------------
+// Output Patch multi-cue selection helpers (pure, CueSummary-based)
+// ---------------------------------------------------------------------------
+
+/** Returns `true` for cue types that carry an audio `output_patch_id`. */
+export function isOutputPatchRoutable(cue: Pick<CueSummary, "cue_type">): boolean {
+  return (
+    cue.cue_type === "audio" ||
+    cue.cue_type === "video" ||
+    cue.cue_type === "mic" ||
+    cue.cue_type === "timecode"
+  );
+}
+
+/**
+ * Walks the cue tree (`cues` including nested `children`) and collects every
+ * selected cue that is Output-Patch-routable, plus all routable descendants of
+ * any selected `"group"` cue recursively. Results are deduplicated by `id` and
+ * preserve cue-list tree order.
+ */
+export function expandOutputPatchTargets(
+  selectedIds: string[],
+  cues: CueSummary[],
+): CueSummary[] {
+  if (selectedIds.length === 0) return [];
+  const selectedSet = new Set(selectedIds);
+  const seen = new Set<string>();
+  const targets: CueSummary[] = [];
+
+  const visit = (list: CueSummary[], withinSelectedGroup: boolean) => {
+    for (const cue of list) {
+      const isSelected = selectedSet.has(cue.id);
+      if ((withinSelectedGroup || isSelected) && isOutputPatchRoutable(cue) && !seen.has(cue.id)) {
+        seen.add(cue.id);
+        targets.push(cue);
+      }
+      if (cue.children && cue.children.length > 0) {
+        const nextWithinGroup =
+          withinSelectedGroup || (isSelected && cue.cue_type === "group");
+        visit(cue.children, nextWithinGroup);
+      }
+    }
+  };
+
+  visit(cues, false);
+  return targets;
+}
+
+export type SelectionPatchSummary =
+  | { kind: "empty" }
+  | { kind: "uniform"; patchId: string | null }
+  | { kind: "mixed" };
+
+/**
+ * Summarises the Output Patch assignment across `targets`.
+ *
+ * Compares each cue's stored `output_patch_id ?? null` directly so that
+ * `null` ("Default", which tracks workspace default changes) remains distinct
+ * from an explicit patch UUID — consistent with `LevelsTab` and `BatchEditMenu`.
+ * `_defaultPatchId` is accepted in the signature for callers that also pass the
+ * workspace default ID.
+ */
+export function summarizeSelectionPatch(
+  targets: CueSummary[],
+  _defaultPatchId: string | null,
+): SelectionPatchSummary {
+  void _defaultPatchId;
+  if (targets.length === 0) return { kind: "empty" };
+  const first = targets[0].output_patch_id ?? null;
+  for (let i = 1; i < targets.length; i++) {
+    if ((targets[i].output_patch_id ?? null) !== first) {
+      return { kind: "mixed" };
+    }
+  }
+  return { kind: "uniform", patchId: first };
 }

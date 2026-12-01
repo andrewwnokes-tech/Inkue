@@ -4,7 +4,7 @@
 //! allocate, block, or do I/O.  All state mutations happen via the command ring
 //! buffer; all outgoing data goes through the status ring buffer.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -180,14 +180,103 @@ impl VoicePool {
 struct AuxStream {
     /// OS device id this stream is open on.
     device_id: String,
+    /// Friendly display name for health alerts.
+    device_name: String,
     /// Output channel count of this stream (for channel-bounds alerts).
     channels: u32,
     voices: VoicePool,
     cmd_prod: ringbuf::HeapProd<AudioCommand>,
     status_cons: ringbuf::HeapCons<AudioStatus>,
-    /// Set by the cpal error callback on DeviceNotAvailable.
+    /// Set by the cpal error callback on fatal stream loss.
     failed: Arc<std::sync::atomic::AtomicBool>,
-    _stream: Stream,
+    /// Monotonic callback count for stall detection in the 2s watchdog.
+    callbacks: Arc<std::sync::atomic::AtomicU64>,
+    /// Callback count observed on the previous watchdog tick.
+    last_watchdog_callbacks: u64,
+    /// When this aux stream was opened (avoids false stall before first callback).
+    opened_at: std::time::Instant,
+    /// Set when no workspace Output Patch still targets `device_id`; reaped by
+    /// `gc_voices` once all playing/paused voices on this stream finish.
+    retired: bool,
+    /// `true` for `OfflineRenderSink` test streams (driven synchronously by tests).
+    is_offline: bool,
+    _stream: Option<Stream>,
+}
+
+/// Aux-stream disconnect/restore updates returned by [`AudioEngine::check_aux_streams`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuxHealthUpdate {
+    Lost {
+        device_id: String,
+        label: String,
+        voices_fell_back: usize,
+        error: String,
+    },
+    Restored {
+        device_id: String,
+        label: String,
+    },
+}
+
+/// Deterministic offline audio sink for integration testing of `AudioEngine`
+/// routing, mixing, resampling, pause/resume, and disconnect handling without
+/// real OS audio hardware.
+pub struct OfflineRenderSink {
+    device_id: String,
+    channels: usize,
+    sample_rate: u32,
+    voices: Arc<ArcSwap<Vec<Arc<Voice>>>>,
+    input_feeds: Arc<Mutex<Vec<InputFeed>>>,
+    cmd_cons: ringbuf::HeapCons<AudioCommand>,
+    status_prod: ringbuf::HeapProd<AudioStatus>,
+    master_gain: Arc<std::sync::atomic::AtomicU32>,
+    output_period: Arc<std::sync::atomic::AtomicU32>,
+    output_callbacks: Arc<std::sync::atomic::AtomicU64>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OfflineRenderSink {
+    /// Render `frames` interleaved `f32` frames through the real `fill_buffer`
+    /// callback (consuming queued commands, mixing active voices, pushing
+    /// status messages, and advancing fractional sample positions).
+    pub fn render_frames(&mut self, frames: usize) -> Vec<f32> {
+        self.output_callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.output_period.store(frames as u32, std::sync::atomic::Ordering::Relaxed);
+        let mut out = vec![0.0_f32; frames * self.channels];
+        fill_buffer(
+            &mut out,
+            self.channels,
+            self.sample_rate,
+            &self.voices,
+            &self.input_feeds,
+            &mut self.cmd_cons,
+            &mut self.status_prod,
+            &self.master_gain,
+            &self.output_period,
+        );
+        out
+    }
+
+    /// Simulate a mid-playback hardware/stream disconnect on this sink.
+    pub fn mark_failed(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn callback_count(&self) -> u64 {
+        self.output_callbacks.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The audio engine.
@@ -230,6 +319,29 @@ pub struct AudioEngine {
     current_device_id: Mutex<Option<String>>,
     /// `true` while running on the default device after the desired one was lost.
     in_fallback: std::sync::atomic::AtomicBool,
+    /// Aux devices that died mid-playback (`device_id -> friendly_name`), used
+    /// by the watchdog to detect hotplug return and clear `"aux-device:*"`.
+    lost_aux_devices: Mutex<BTreeMap<String, String>>,
+    /// `true` when constructed via [`AudioEngine::new_offline`] (never touches
+    /// OS audio hardware or spawns warmup threads).
+    offline: bool,
+}
+
+/// Snapshot of a playing/paused voice's trimmed clip timing and file position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceTimingSnapshot {
+    /// Current playback position in the file (ms from file start 0..file_duration_ms).
+    pub media_pos_ms: u64,
+    /// Elapsed playback time in the trimmed clip (ms, adjusted for playback rate),
+    /// including completed loop passes + offset into current pass.
+    pub clip_elapsed_ms: u64,
+    /// Total remaining playback time across current pass + remaining finite loops
+    /// (`None` when `loops_remaining == u32::MAX`).
+    pub remaining_ms: Option<u64>,
+    /// Remaining playback time in the current loop pass (ms, adjusted for playback rate).
+    pub pass_remaining_ms: u64,
+    /// Duration of one trimmed loop pass (ms, adjusted for playback rate).
+    pub pass_duration_ms: u64,
 }
 
 /// Snapshot of the output device's health, read by the device watchdog.
@@ -336,6 +448,8 @@ impl EngineCore {
                 if started_in_fallback { None } else { config.device_id.clone() },
             ),
             in_fallback: std::sync::atomic::AtomicBool::new(started_in_fallback),
+            lost_aux_devices: Mutex::new(BTreeMap::new()),
+            offline: false,
         });
 
         // A broken configured device (HDMI with no display, unplugged interface)
@@ -408,6 +522,160 @@ impl AudioEngine {
         EngineCore::new().assemble(config, None, stream_failed, false)
     }
 
+    /// Construct a deterministic **offline** engine wired to an
+    /// [`OfflineRenderSink`] instead of a `cpal` hardware stream.
+    ///
+    /// Skips the `inkue-device-warmup` thread and never touches OS audio
+    /// devices.  Used by automated routing/resampling/watchdog tests to drive
+    /// real [`fill_buffer`] mixing across main and aux sinks.
+    pub fn new_offline(
+        sample_rate: u32,
+        channels: u32,
+        device_id: Option<&str>,
+    ) -> (Arc<Self>, OfflineRenderSink) {
+        let core = EngineCore::new();
+        let (cmd_prod, cmd_cons) = HeapRb::<AudioCommand>::new(RING_CAPACITY).split();
+        let (status_prod, status_cons) = HeapRb::<AudioStatus>::new(RING_CAPACITY).split();
+        let stream_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = MachineAudioConfig {
+            device_id: device_id.map(str::to_string),
+            ..MachineAudioConfig::default()
+        };
+
+        let sink = OfflineRenderSink {
+            device_id: device_id.unwrap_or("main").to_string(),
+            channels: channels.max(1) as usize,
+            sample_rate: sample_rate.max(1),
+            voices: core.voices.rt_handle(),
+            input_feeds: Arc::clone(&core.input_feeds),
+            cmd_cons,
+            status_prod,
+            master_gain: Arc::clone(&core.master_gain),
+            output_period: Arc::clone(&core.output_period),
+            output_callbacks: Arc::clone(&core.output_callbacks),
+            failed: Arc::clone(&stream_failed),
+        };
+
+        let engine = Arc::new(AudioEngine {
+            device_manager: Mutex::new(DeviceManager::new()),
+            cmd_prod: Mutex::new(cmd_prod),
+            status_cons: Mutex::new(status_cons),
+            voices: core.voices,
+            aux_streams: Mutex::new(Vec::new()),
+            input_feeds: core.input_feeds,
+            _stream: Mutex::new(None),
+            sample_rate: std::sync::atomic::AtomicU32::new(sample_rate.max(1)),
+            output_channels: std::sync::atomic::AtomicU32::new(channels.max(1)),
+            default_out_offset: std::sync::atomic::AtomicU32::new(0),
+            master_gain: core.master_gain,
+            output_period: core.output_period,
+            output_callbacks: core.output_callbacks,
+            stream_failed: Mutex::new(stream_failed),
+            desired_config: Mutex::new(config.clone()),
+            current_device_id: Mutex::new(config.device_id),
+            in_fallback: std::sync::atomic::AtomicBool::new(false),
+            lost_aux_devices: Mutex::new(BTreeMap::new()),
+            offline: true,
+        });
+
+        (engine, sink)
+    }
+
+    /// Attach a deterministic offline aux stream for `device_id` and return
+    /// its [`OfflineRenderSink`].
+    pub fn attach_offline_aux(
+        &self,
+        device_id: &str,
+        sample_rate: u32,
+        channels: u32,
+    ) -> OfflineRenderSink {
+        let voices = VoicePool::new();
+        let feeds: Arc<Mutex<Vec<InputFeed>>> = Arc::new(Mutex::new(Vec::new()));
+        let (cmd_prod, cmd_cons) = HeapRb::<AudioCommand>::new(RING_CAPACITY).split();
+        let (status_prod, status_cons) = HeapRb::<AudioStatus>::new(RING_CAPACITY).split();
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callbacks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let output_period = Arc::new(std::sync::atomic::AtomicU32::new(256));
+
+        let sink = OfflineRenderSink {
+            device_id: device_id.to_string(),
+            channels: channels.max(1) as usize,
+            sample_rate: sample_rate.max(1),
+            voices: voices.rt_handle(),
+            input_feeds: Arc::clone(&feeds),
+            cmd_cons,
+            status_prod,
+            master_gain: Arc::clone(&self.master_gain),
+            output_period,
+            output_callbacks: Arc::clone(&callbacks),
+            failed: Arc::clone(&failed),
+        };
+
+        let stream = AuxStream {
+            device_id: device_id.to_string(),
+            device_name: device_id.to_string(),
+            channels: channels.max(1),
+            voices,
+            cmd_prod,
+            status_cons,
+            failed,
+            callbacks,
+            last_watchdog_callbacks: 0,
+            opened_at: std::time::Instant::now(),
+            retired: false,
+            is_offline: true,
+            _stream: None,
+        };
+
+        if let Ok(mut aux) = self.aux_streams.lock() {
+            aux.retain(|s| s.device_id != device_id);
+            aux.push(stream);
+        }
+        if let Ok(mut lost) = self.lost_aux_devices.lock() {
+            lost.remove(device_id);
+        }
+        crate::health::clear(&aux_device_alert_key(device_id));
+        crate::health::clear(&patch_device_alert_key(device_id));
+
+        sink
+    }
+
+    /// Device IDs of currently open aux streams.
+    pub fn active_aux_devices(&self) -> Vec<String> {
+        self.aux_streams
+            .lock()
+            .map(|aux| aux.iter().map(|s| s.device_id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether the aux stream for `device_id` is currently marked retired.
+    pub fn aux_stream_retired(&self, device_id: &str) -> Option<bool> {
+        self.aux_streams
+            .lock()
+            .ok()
+            .and_then(|aux| aux.iter().find(|s| s.device_id == device_id).map(|s| s.retired))
+    }
+
+    /// Current playback state of `voice_id` across main and aux pools.
+    pub fn voice_state(&self, voice_id: VoiceId) -> Option<VoiceState> {
+        self.with_voice(voice_id, |v| v.voice_state())
+    }
+
+    /// Current integer frame position of `voice_id` across main and aux pools.
+    pub fn voice_frame_pos(&self, voice_id: VoiceId) -> Option<u64> {
+        self.with_voice(voice_id, |v| v.current_frame())
+    }
+
+    /// Current active `start_frame` of `voice_id` across main and aux pools.
+    pub fn voice_start_frame(&self, voice_id: VoiceId) -> Option<u64> {
+        self.with_voice(voice_id, |v| v.inner.start_frame())
+    }
+
+    /// Current fractional frame position of `voice_id` across main and aux pools.
+    pub fn voice_fractional_frame_pos(&self, voice_id: VoiceId) -> Option<f64> {
+        self.with_voice(voice_id, |v| v.fractional_frame())
+    }
+
     // ── Device resilience ─────────────────────────────────────────────────────
 
     /// Monotonic output-callback count.  The watchdog flags a dead stream when
@@ -442,16 +710,18 @@ impl AudioEngine {
             (true, Some(id)) => {
                 // Enumerate off the manager lock (bounded) so a slow WASAPI query
                 // never stalls a concurrent main-thread reader of the cache.
-                let devices = crate::engine::device_manager::run_bounded(
+                if let Some(devices) = crate::engine::device_manager::run_bounded(
                     crate::engine::device_manager::ENUM_TIMEOUT,
                     crate::engine::device_manager::enumerate_output_devices,
-                )
-                .unwrap_or_default();
-                let present = devices.iter().any(|d| &d.id == id);
-                if let Ok(mut mgr) = self.device_manager.lock() {
-                    mgr.replace_cache(devices);
+                ) {
+                    let present = devices.iter().any(|d| &d.id == id);
+                    if let Ok(mut mgr) = self.device_manager.lock() {
+                        mgr.replace_cache(devices);
+                    }
+                    present
+                } else {
+                    false
                 }
-                present
             }
             _ => true,
         };
@@ -504,6 +774,7 @@ impl AudioEngine {
         };
         match self.restart(&desired) {
             Ok(()) => {
+                self.in_fallback.store(false, std::sync::atomic::Ordering::Relaxed);
                 log::info!("Audio output device opened on retry");
                 true
             }
@@ -551,11 +822,12 @@ impl AudioEngine {
     /// Add a pre-decoded voice to the pool and issue a Play command.
     pub fn play_voice(&self, mut voice: Voice) -> Result<VoiceId> {
         self.apply_default_offset(&mut voice);
-        self.check_channel_bounds(&voice, self.output_channels());
+        let (is_matrix, highest) = inspect_pre_submit_bounds(&voice);
         let id = voice.id;
         let arc = Arc::new(voice);
         arc.set_playing();
 
+        self.apply_channel_bounds_alert(&arc, self.output_channels(), is_matrix, highest);
         self.voices.push(Arc::clone(&arc)).map_err(|_| anyhow!("voices mutex poisoned"))?;
 
         self.send_command(AudioCommand::Play { voice_id: id })?;
@@ -571,11 +843,12 @@ impl AudioEngine {
     /// with no A/V offset.
     pub fn play_voice_paused(&self, mut voice: Voice) -> Result<VoiceId> {
         self.apply_default_offset(&mut voice);
-        self.check_channel_bounds(&voice, self.output_channels());
+        let (is_matrix, highest) = inspect_pre_submit_bounds(&voice);
         let id = voice.id;
         let arc = Arc::new(voice);
         arc.set_paused();
 
+        self.apply_channel_bounds_alert(&arc, self.output_channels(), is_matrix, highest);
         self.voices.push(Arc::clone(&arc)).map_err(|_| anyhow!("voices mutex poisoned"))?;
 
         // No Play command — the callback only mixes Playing/FadingOut voices, so
@@ -594,11 +867,8 @@ impl AudioEngine {
         let main = self.current_device_id.lock().ok().and_then(|c| c.clone());
         let default_dev = match main {
             Some(_) => None,
-            None => self
-                .device_manager
-                .lock()
-                .ok()
-                .and_then(|m| m.default_device().map(|d| d.id.clone())),
+            None if self.offline => None,
+            None => DeviceManager::default_device_id(),
         };
         resolves_to_main_device(dev, main.as_deref(), default_dev.as_deref())
     }
@@ -612,9 +882,13 @@ impl AudioEngine {
     /// the operator.
     pub fn play_voice_routed(&self, voice: Voice, device_id: Option<&str>) -> Result<VoiceId> {
         if self.routes_to_main(device_id) {
-            // Routing is healthy again — retire any stale device alert so the
-            // banner always matches the latest GO.
-            crate::health::clear("output-patch-device");
+            // Only clear a device fallback alert if this GO actually targeted
+            // that specific device (now serving as main); never clear alerts for
+            // unrelated disconnected aux devices.
+            if let Some(dev) = device_id.filter(|d| !d.is_empty()) {
+                crate::health::clear(&patch_device_alert_key(dev));
+                crate::health::clear(&aux_device_alert_key(dev));
+            }
             return self.play_voice(voice);
         }
         // routes_to_main returned false, so device_id is Some(non-empty).
@@ -624,9 +898,9 @@ impl AudioEngine {
             Err((voice, e)) => {
                 log::warn!("[audio] patch device '{dev}' unavailable ({e}) — playing on main output");
                 crate::health::set(crate::health::HealthAlert::new(
-                    "output-patch-device",
+                    patch_device_alert_key(dev),
                     crate::health::HealthLevel::Warning,
-                    format!("Patch output device unavailable — audio routed to the main output ({e})"),
+                    format!("Patch output device \"{dev}\" unavailable — audio routed to the main output ({e})"),
                 ));
                 self.play_voice(voice)
             }
@@ -637,7 +911,10 @@ impl AudioEngine {
     /// Used for a video's audio track when its patch targets another device.
     pub fn play_voice_paused_routed(&self, voice: Voice, device_id: Option<&str>) -> Result<VoiceId> {
         if self.routes_to_main(device_id) {
-            crate::health::clear("output-patch-device");
+            if let Some(dev) = device_id.filter(|d| !d.is_empty()) {
+                crate::health::clear(&patch_device_alert_key(dev));
+                crate::health::clear(&aux_device_alert_key(dev));
+            }
             return self.play_voice_paused(voice);
         }
         let dev = device_id.unwrap_or_default();
@@ -646,9 +923,9 @@ impl AudioEngine {
             Err((voice, e)) => {
                 log::warn!("[audio] patch device '{dev}' unavailable ({e}) — playing on main output");
                 crate::health::set(crate::health::HealthAlert::new(
-                    "output-patch-device",
+                    patch_device_alert_key(dev),
                     crate::health::HealthLevel::Warning,
-                    format!("Patch output device unavailable — audio routed to the main output ({e})"),
+                    format!("Patch output device \"{dev}\" unavailable — audio routed to the main output ({e})"),
                 ));
                 self.play_voice_paused(voice)
             }
@@ -665,50 +942,177 @@ impl AudioEngine {
         device_id: &str,
         start: bool,
     ) -> std::result::Result<VoiceId, (Voice, anyhow::Error)> {
-        let mut aux = match self.aux_streams.lock() {
-            Ok(g) => g,
-            Err(_) => return Err((voice, anyhow!("aux_streams mutex poisoned"))),
-        };
+        // Phase 1: check under lock whether a healthy stream already exists, or
+        // extract a failed stream so we can drop its handle and reopen off-lock.
+        let mut dead_stream: Option<AuxStream> = None;
+        let mut need_open = false;
+        {
+            let mut aux = match self.aux_streams.lock() {
+                Ok(g) => g,
+                Err(_) => return Err((voice, anyhow!("aux_streams mutex poisoned"))),
+            };
+            if let Some(pos) = aux.iter().position(|s| {
+                s.device_id == device_id && s.failed.load(std::sync::atomic::Ordering::Relaxed)
+            }) {
+                dead_stream = Some(aux.remove(pos));
+            }
+            if !aux.iter().any(|s| s.device_id == device_id) {
+                need_open = true;
+            }
+            if dead_stream.is_none() && !need_open {
+                return self.push_voice_to_aux_locked(&mut aux, voice, device_id, start);
+            }
+        }
 
-        // Drop a dead stream for this device so it is reopened fresh below.
-        aux.retain(|s| {
-            !(s.device_id == device_id && s.failed.load(std::sync::atomic::Ordering::Relaxed))
-        });
+        // Phase 2 (off-lock): stop dead stream cleanly and rescue any active voices.
+        let mut rescued_voices: Vec<Arc<Voice>> = Vec::new();
+        if let Some(mut dead) = dead_stream {
+            dead._stream = None;
+            if let Some(surviving) = dead.voices.with(|pool| {
+                pool.iter()
+                    .filter(|v| !matches!(v.voice_state(), VoiceState::Stopped | VoiceState::Idle))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }) {
+                rescued_voices = surviving;
+            }
+        }
 
-        if !aux.iter().any(|s| s.device_id == device_id) {
+        // Phase 3 (off-lock): open a new stream if needed.
+        let mut opened_stream: Option<AuxStream> = None;
+        if need_open {
+            if self.offline {
+                self.rescue_voices_to_main(rescued_voices);
+                return Err((voice, anyhow!("Audio device '{device_id}' unavailable (offline)")));
+            }
             let buffer_size = self
                 .desired_config
                 .lock()
                 .map(|c| c.buffer_size)
                 .unwrap_or(256);
-            match open_aux_stream(device_id, buffer_size, Arc::clone(&self.master_gain)) {
+            let device_name = self
+                .device_manager
+                .lock()
+                .ok()
+                .and_then(|mgr| {
+                    mgr.devices()
+                        .iter()
+                        .find(|d| d.id == device_id)
+                        .map(|d| d.name.clone())
+                })
+                .unwrap_or_else(|| device_id.to_string());
+            match open_aux_stream(device_id, &device_name, buffer_size, Arc::clone(&self.master_gain)) {
                 Ok(s) => {
                     log::info!("[audio] aux output stream opened on '{device_id}'");
-                    crate::health::clear("output-patch-device");
-                    aux.push(s);
+                    crate::health::clear(&patch_device_alert_key(device_id));
+                    crate::health::clear(&aux_device_alert_key(device_id));
+                    if let Ok(mut lost) = self.lost_aux_devices.lock() {
+                        lost.remove(device_id);
+                    }
+                    opened_stream = Some(s);
                 }
-                Err(e) => return Err((voice, e)),
+                Err(e) => {
+                    self.rescue_voices_to_main(rescued_voices);
+                    return Err((voice, e));
+                }
             }
         }
 
-        // Both branches above guarantee the stream exists here.
-        let Some(stream) = aux.iter_mut().find(|s| s.device_id == device_id) else {
+        // Phase 4: re-acquire aux_streams, insert/merge rescued voices, and submit `voice`.
+        let mut unused_new: Option<AuxStream> = None;
+        let res = match self.aux_streams.lock() {
+            Ok(mut aux) => {
+                if let Some(new_stream) = opened_stream {
+                    if let Some(existing) = aux.iter_mut().find(|s| s.device_id == device_id) {
+                        existing.retired = false;
+                        unused_new = Some(new_stream);
+                    } else {
+                        aux.push(new_stream);
+                    }
+                }
+                if !rescued_voices.is_empty() {
+                    if let Some(idx) = aux.iter().position(|s| s.device_id == device_id) {
+                        let target_ch = aux[idx].channels;
+                        let mut pushed = Vec::with_capacity(rescued_voices.len());
+                        let mut fallback = Vec::new();
+                        for rv in rescued_voices {
+                            let (is_matrix, highest) = inspect_pre_submit_bounds(&rv);
+                            let oob = highest.is_some_and(|h| h >= target_ch as usize);
+                            rv.uses_matrix
+                                .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+                            rv.out_of_bounds
+                                .store(oob, std::sync::atomic::Ordering::Relaxed);
+                            match aux[idx].voices.push(Arc::clone(&rv)) {
+                                Ok(()) => pushed.push((rv, is_matrix, highest)),
+                                Err(rv) => fallback.push(rv),
+                            }
+                        }
+                        for (rv, is_matrix, highest) in pushed {
+                            self.apply_channel_bounds_alert_with_aux(
+                                &rv, target_ch, is_matrix, highest, &aux,
+                            );
+                        }
+                        if !fallback.is_empty() {
+                            drop(aux);
+                            drop(unused_new);
+                            self.rescue_voices_to_main(fallback);
+                            return Err((voice, anyhow!("aux voice pool poisoned")));
+                        }
+                    } else {
+                        drop(aux);
+                        drop(unused_new);
+                        self.rescue_voices_to_main(rescued_voices);
+                        return Err((voice, anyhow!("aux stream vanished")));
+                    }
+                }
+                self.push_voice_to_aux_locked(&mut aux, voice, device_id, start)
+            }
+            Err(_) => {
+                drop(opened_stream);
+                self.rescue_voices_to_main(rescued_voices);
+                Err((voice, anyhow!("aux_streams mutex poisoned")))
+            }
+        };
+        drop(unused_new);
+        res
+    }
+
+    fn push_voice_to_aux_locked(
+        &self,
+        aux: &mut [AuxStream],
+        voice: Voice,
+        device_id: &str,
+        start: bool,
+    ) -> std::result::Result<VoiceId, (Voice, anyhow::Error)> {
+        let Some(idx) = aux.iter().position(|s| s.device_id == device_id) else {
             return Err((voice, anyhow!("aux stream vanished")));
         };
+        // Re-pointing a patch back to a retired stream reactivates it.
+        aux[idx].retired = false;
+        let stream_channels = aux[idx].channels;
 
-        self.check_channel_bounds(&voice, stream.channels);
+        let (is_matrix, highest) = inspect_pre_submit_bounds(&voice);
         let id = voice.id;
         let arc = Arc::new(voice);
         if start { arc.set_playing(); } else { arc.set_paused(); }
-        if let Err(arc) = stream.voices.push(arc) {
+        let oob = highest.is_some_and(|h| h >= stream_channels as usize);
+        arc.uses_matrix
+            .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+        arc.out_of_bounds
+            .store(oob, std::sync::atomic::Ordering::Relaxed);
+
+        let arc_check = Arc::clone(&arc);
+        if let Err(returned) = aux[idx].voices.push(arc) {
+            drop(arc_check);
             // Poisoned aux pool — recover the (still sole-owned) Voice so the
             // caller can fall the cue back to the main output.
-            let voice = Arc::try_unwrap(arc)
+            let voice = Arc::try_unwrap(returned)
                 .unwrap_or_else(|_| unreachable!("push failure keeps the only ref"));
             return Err((voice, anyhow!("aux voice pool poisoned")));
         }
+        self.apply_channel_bounds_alert_with_aux(&arc_check, stream_channels, is_matrix, highest, aux);
         if start {
-            let _ = stream.cmd_prod.try_push(AudioCommand::Play { voice_id: id });
+            let _ = aux[idx].cmd_prod.try_push(AudioCommand::Play { voice_id: id });
         }
         Ok(id)
     }
@@ -852,9 +1256,11 @@ impl AudioEngine {
             }
         }
 
+        let (is_matrix, highest) = inspect_pre_submit_bounds(&voice);
         let id = voice.id;
         let arc = Arc::new(voice);
         arc.set_playing();
+        self.apply_channel_bounds_alert(&arc, self.output_channels(), is_matrix, highest);
         self.voices.push(Arc::clone(&arc)).map_err(|_| anyhow!("voices mutex poisoned"))?;
         self.send_command(AudioCommand::Play { voice_id: id })?;
         Ok(id)
@@ -868,28 +1274,96 @@ impl AudioEngine {
         output: u8,
         gain: f32,
     ) -> Result<()> {
-        self.broadcast_command(AudioCommand::SetCrosspoint { voice_id, input, output, gain })
+        if (input as usize) >= crate::engine::voice::MATRIX_INPUTS
+            || (output as usize) >= crate::engine::voice::MATRIX_OUTPUTS
+        {
+            return Ok(());
+        }
+        self.broadcast_command(AudioCommand::SetCrosspoint { voice_id, input, output, gain })?;
+        if let Some((voice, stream_channels)) = self.find_voice_with_channels(voice_id) {
+            let was_using_matrix =
+                voice.uses_matrix.swap(true, std::sync::atomic::Ordering::AcqRel);
+            if !was_using_matrix {
+                voice
+                    .out_of_bounds
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if !self.has_active_oob_voice(Some(voice.id), voice.patch_id, false) {
+                    crate::health::clear(&patch_channel_alert_key(voice.patch_id, false));
+                }
+            }
+
+            let bit = 1_u32
+                << (input as usize * crate::engine::voice::MATRIX_OUTPUTS + output as usize);
+            let new_mask = if gain != 0.0 {
+                voice
+                    .matrix_active_mask
+                    .fetch_or(bit, std::sync::atomic::Ordering::AcqRel)
+                    | bit
+            } else {
+                voice
+                    .matrix_active_mask
+                    .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel)
+                    & !bit
+            };
+            let highest = crate::engine::voice::LevelMatrix::highest_output_from_mask(new_mask);
+            self.apply_channel_bounds_alert(&voice, stream_channels, true, highest);
+        }
+        Ok(())
     }
 
-    /// Apply a whole level matrix to a playing voice, one crosspoint at a
-    /// time.  `None` clears it, returning the voice to pan routing.
+    /// Apply a whole level matrix to a playing voice in a single RT-safe
+    /// command.  `None` clears it, returning the voice to pan routing.
     pub fn set_voice_level_matrix(
         &self,
         voice_id: VoiceId,
         matrix: Option<&crate::engine::voice::LevelMatrix>,
     ) -> Result<()> {
         match matrix {
-            None => self.broadcast_command(AudioCommand::ClearLevelMatrix { voice_id }),
-            Some(m) => {
-                for (input, row) in m.gains.iter().enumerate() {
-                    for (output, &gain) in row.iter().enumerate() {
-                        self.broadcast_command(AudioCommand::SetCrosspoint {
-                            voice_id,
-                            input: input as u8,
-                            output: output as u8,
-                            gain,
-                        })?;
+            None => {
+                self.broadcast_command(AudioCommand::ClearLevelMatrix { voice_id })?;
+                if let Some((voice, stream_channels)) = self.find_voice_with_channels(voice_id) {
+                    // Clear any matrix alert scoped to this voice if no active sibling still needs it,
+                    // then re-evaluate pan-mode out_l/out_r bounds.
+                    voice
+                        .uses_matrix
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    voice
+                        .out_of_bounds
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    voice
+                        .matrix_active_mask
+                        .store(0, std::sync::atomic::Ordering::Release);
+                    if !self.has_active_oob_voice(Some(voice.id), voice.patch_id, true) {
+                        crate::health::clear(&patch_channel_alert_key(voice.patch_id, true));
                     }
+                    let highest = Some(voice.out_l.max(voice.out_r));
+                    self.apply_channel_bounds_alert(&voice, stream_channels, false, highest);
+                }
+                Ok(())
+            }
+            Some(m) => {
+                self.broadcast_command(AudioCommand::SetLevelMatrix {
+                    voice_id,
+                    matrix: *m,
+                })?;
+                if let Some((voice, stream_channels)) = self.find_voice_with_channels(voice_id) {
+                    let was_using_matrix =
+                        voice.uses_matrix.swap(true, std::sync::atomic::Ordering::AcqRel);
+                    if !was_using_matrix {
+                        voice
+                            .out_of_bounds
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        if !self.has_active_oob_voice(Some(voice.id), voice.patch_id, false) {
+                            crate::health::clear(&patch_channel_alert_key(voice.patch_id, false));
+                        }
+                    }
+                    let mask = m.active_mask();
+                    voice
+                        .matrix_active_mask
+                        .store(mask, std::sync::atomic::Ordering::Release);
+                    let highest =
+                        crate::engine::voice::LevelMatrix::highest_output_from_mask(mask);
+                    self.apply_channel_bounds_alert(&voice, stream_channels, true, highest);
                 }
                 Ok(())
             }
@@ -912,7 +1386,7 @@ impl AudioEngine {
     }
 
     pub fn pause_voice(&self, voice_id: VoiceId) -> Result<()> {
-        self.send_command(AudioCommand::Pause { voice_id })
+        self.broadcast_command(AudioCommand::Pause { voice_id })
     }
 
     pub fn resume_voice(&self, voice_id: VoiceId) -> Result<()> {
@@ -930,6 +1404,25 @@ impl AudioEngine {
     /// Seek a voice to the given decoded-audio frame position.
     pub fn seek_voice(&self, voice_id: VoiceId, frame_pos: u64) -> Result<()> {
         self.broadcast_command(AudioCommand::Seek { voice_id, frame_pos })
+    }
+
+    /// Live-update a voice's trimmed start/end frames, remaining loop count,
+    /// and playback rate multiplier.
+    pub fn set_voice_trim(
+        &self,
+        voice_id: VoiceId,
+        start_frame: u64,
+        end_frame: Option<u64>,
+        loops_remaining: u32,
+        rate: f32,
+    ) -> Result<()> {
+        self.broadcast_command(AudioCommand::SetTrim {
+            voice_id,
+            start_frame,
+            end_frame,
+            loops_remaining,
+            rate,
+        })
     }
 
     /// Live mixer fader: set the patch-gain multiplier on every playing voice
@@ -952,16 +1445,66 @@ impl AudioEngine {
     /// unlike a cue's wall-clock elapsed.  Used for UI time displays.
     pub fn voice_position_ms(&self, voice_id: VoiceId) -> Option<u64> {
         self.with_voice(voice_id, |v| {
-            v.current_frame() * 1000 / v.sample_rate.max(1) as u64
+            (v.fractional_frame() * 1000.0 / v.sample_rate.max(1) as f64).round() as u64
+        })
+    }
+
+    /// Compute a lock-free timing snapshot (`media_pos_ms`, `clip_elapsed_ms`,
+    /// `remaining_ms`, `pass_remaining_ms`, `pass_duration_ms`) directly from
+    /// the voice's atomic frame/trim/loop state.
+    pub fn voice_timing(&self, voice_id: VoiceId) -> Option<VoiceTimingSnapshot> {
+        self.with_voice(voice_id, |v| {
+            let sr = v.sample_rate.max(1) as f64;
+            let rate = (v.inner.rate() as f64).max(0.05);
+            let total_frames = v.total_frames();
+            let cur_frame = v.fractional_frame().clamp(0.0, total_frames as f64);
+            let media_pos_ms = (cur_frame * 1000.0 / sr).round() as u64;
+
+            let start_f = (v.inner.start_frame().min(total_frames)) as f64;
+            let end_atom = v.inner.end_frame_atomic.load(std::sync::atomic::Ordering::Relaxed);
+            let end_f = (end_atom.min(total_frames) as f64).max(start_f);
+            let clip_frames = (end_f - start_f).max(0.0);
+
+            let pos_in_pass = (cur_frame - start_f).clamp(0.0, clip_frames);
+            let rem_in_pass = (end_f - cur_frame).clamp(0.0, clip_frames);
+
+            let effective_sr = sr * rate;
+            let pass_duration_ms = (clip_frames * 1000.0 / effective_sr).round() as u64;
+            let pass_remaining_ms = (rem_in_pass * 1000.0 / effective_sr).round() as u64;
+
+            let loops_done = v
+                .inner
+                .loops_completed
+                .load(std::sync::atomic::Ordering::Relaxed) as f64;
+            let elapsed_frames = loops_done * clip_frames + pos_in_pass;
+            let clip_elapsed_ms = (elapsed_frames * 1000.0 / effective_sr).round() as u64;
+
+            let loops_rem = v
+                .inner
+                .loops_remaining
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let remaining_ms = if loops_rem == u32::MAX {
+                None
+            } else {
+                let total_rem_frames = rem_in_pass + (loops_rem as f64) * clip_frames;
+                Some((total_rem_frames * 1000.0 / effective_sr).round() as u64)
+            };
+
+            VoiceTimingSnapshot {
+                media_pos_ms,
+                clip_elapsed_ms,
+                remaining_ms,
+                pass_remaining_ms,
+                pass_duration_ms,
+            }
         })
     }
 
     /// Close every aux stream and clear routing alerts.
     ///
-    /// Called on any event that changes the routing universe — main device /
-    /// backend change, Output Patch edits — so no stream keeps playing on an
-    /// output the operator just re-configured away from, and no stale banner
-    /// contradicts the new reality.  The next GO reopens what it needs.
+    /// Called on main device / backend changes (`AudioEngine::restart`).
+    /// Individual Output Patch edits use [`Self::reconcile_aux_streams`] so
+    /// unrelated playing aux streams are never interrupted.
     pub fn close_all_aux(&self) {
         if let Ok(mut aux) = self.aux_streams.lock() {
             if !aux.is_empty() {
@@ -969,28 +1512,398 @@ impl AudioEngine {
             }
             aux.clear();
         }
-        crate::health::clear("output-patch-device");
-        crate::health::clear("output-patch-channels");
+        if let Ok(mut lost) = self.lost_aux_devices.lock() {
+            lost.clear();
+        }
+        for alert in crate::health::snapshot() {
+            if alert.key.starts_with("output-patch-device")
+                || alert.key.starts_with("output-patch-channels")
+                || alert.key.starts_with("aux-device:")
+            {
+                crate::health::clear(&alert.key);
+            }
+        }
     }
 
-    /// Raise or clear the "patch routes to a channel the device does not
-    /// have" alert for one submitted voice.  Reflects the **latest** GO, so
-    /// the banner always matches what the operator just heard (or didn't).
-    fn check_channel_bounds(&self, voice: &Voice, device_channels: u32) {
-        let highest = voice.out_l.max(voice.out_r);
-        if highest >= device_channels as usize {
+    /// Clear scoped channel-bounds alerts belonging to `patch_id`.
+    pub fn clear_patch_channel_alerts(&self, patch_id: Uuid) {
+        crate::health::clear(&patch_channel_alert_key(Some(patch_id), false));
+        crate::health::clear(&patch_channel_alert_key(Some(patch_id), true));
+    }
+
+    /// Reconcile scoped channel-bounds alerts belonging to `patch_id`:
+    /// clears `output-patch-channels:patch:{patch_id}` and/or
+    /// `output-patch-channels:matrix:{patch_id}` only when no active
+    /// (`!Stopped && !Idle`) voice in `self.voices` or `self.aux_streams`
+    /// still shares `patch_id` with that routing mode and `out_of_bounds == true`.
+    pub fn reconcile_patch_channel_alerts(&self, patch_id: Uuid) {
+        if !self.has_active_oob_voice(None, Some(patch_id), false) {
+            crate::health::clear(&patch_channel_alert_key(Some(patch_id), false));
+        }
+        if !self.has_active_oob_voice(None, Some(patch_id), true) {
+            crate::health::clear(&patch_channel_alert_key(Some(patch_id), true));
+        }
+    }
+
+    /// Reconcile active aux streams with the workspace's current patch device IDs.
+    ///
+    /// Streams whose `device_id` is no longer referenced by any patch are marked
+    /// `retired` (and closed immediately if idle; otherwise left alive until
+    /// their playing/paused voices finish and [`Self::gc_voices`] reaps them).
+    /// Unrelated aux streams keep playing with zero interruption.
+    pub fn reconcile_aux_streams(&self, active_device_ids: &[String]) {
+        if let Ok(mut aux) = self.aux_streams.lock() {
+            for s in aux.iter_mut() {
+                s.retired = !active_device_ids.iter().any(|id| id == &s.device_id);
+            }
+            aux.retain(|s| {
+                let empty = s.voices.with(|p| p.is_empty()).unwrap_or(true);
+                !(s.retired && empty)
+            });
+        }
+        if let Ok(mut lost) = self.lost_aux_devices.lock() {
+            lost.retain(|id, _| active_device_ids.iter().any(|active| active == id));
+        }
+        for alert in crate::health::snapshot() {
+            if let Some(dev) = alert
+                .key
+                .strip_prefix("aux-device:")
+                .or_else(|| alert.key.strip_prefix("output-patch-device:"))
+            {
+                if !active_device_ids.iter().any(|active| active == dev) {
+                    crate::health::clear(&alert.key);
+                }
+            }
+        }
+    }
+
+    /// Inspect all aux streams for mid-playback failures or callback stalls,
+    /// attempt one transient reopen, or fall surviving voices back to the main
+    /// stream and report lost/restored devices for the health banner.
+    pub fn check_aux_streams(&self) -> Vec<AuxHealthUpdate> {
+        let mut dead_streams = Vec::new();
+        if let Ok(mut aux) = self.aux_streams.lock() {
+            let mut i = 0;
+            while i < aux.len() {
+                let is_dead = {
+                    let s = &mut aux[i];
+                    let failed = s.failed.load(std::sync::atomic::Ordering::Relaxed);
+                    let cb = s.callbacks.load(std::sync::atomic::Ordering::Relaxed);
+                    let stalled = !s.is_offline
+                        && s.opened_at.elapsed() >= std::time::Duration::from_secs(2)
+                        && cb == s.last_watchdog_callbacks;
+                    if !(failed || stalled) {
+                        s.last_watchdog_callbacks = cb;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if is_dead {
+                    dead_streams.push(aux.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        let mut updates = Vec::new();
+        let buffer_size = self
+            .desired_config
+            .lock()
+            .map(|c| c.buffer_size)
+            .unwrap_or(256);
+
+        for mut dead in dead_streams {
+            // Drop the cpal Stream first so its RT callback thread stops before
+            // we touch surviving voices or reopen the device.
+            dead._stream = None;
+            let surviving: Vec<Arc<Voice>> = dead
+                .voices
+                .with(|pool| {
+                    pool.iter()
+                        .filter(|v| !matches!(v.voice_state(), VoiceState::Stopped | VoiceState::Idle))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if !dead.retired {
+                let reopen_err = if !dead.is_offline && !self.offline {
+                    match open_aux_stream(
+                        &dead.device_id,
+                        &dead.device_name,
+                        buffer_size,
+                        Arc::clone(&self.master_gain),
+                    ) {
+                        Ok(new_stream) => {
+                            self.insert_or_merge_reopened_aux(new_stream, surviving);
+                            continue;
+                        }
+                        Err(e) => e.to_string(),
+                    }
+                } else {
+                    "aux stream disconnected".to_string()
+                };
+
+                if let Ok(mut lost) = self.lost_aux_devices.lock() {
+                    lost.insert(dead.device_id.clone(), dead.device_name.clone());
+                }
+
+                let fell_back = self.rescue_voices_to_main(surviving);
+                updates.push(AuxHealthUpdate::Lost {
+                    device_id: dead.device_id,
+                    label: dead.device_name,
+                    voices_fell_back: fell_back,
+                    error: reopen_err,
+                });
+            } else {
+                self.rescue_voices_to_main(surviving);
+            }
+        }
+
+        let lost_snapshot: Vec<(String, String)> = self
+            .lost_aux_devices
+            .lock()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+
+        if !lost_snapshot.is_empty() && !self.offline {
+            if let Some(devices) = crate::engine::device_manager::run_bounded(
+                crate::engine::device_manager::ENUM_TIMEOUT,
+                crate::engine::device_manager::enumerate_output_devices,
+            ) {
+                for (lost_id, lost_name) in lost_snapshot {
+                    if devices.iter().any(|d| d.id == lost_id) {
+                        if let Ok(mut lost) = self.lost_aux_devices.lock() {
+                            lost.remove(&lost_id);
+                        }
+                        updates.push(AuxHealthUpdate::Restored {
+                            device_id: lost_id,
+                            label: lost_name,
+                        });
+                    }
+                }
+                if let Ok(mut mgr) = self.device_manager.lock() {
+                    mgr.replace_cache(devices);
+                }
+            }
+        }
+
+        updates
+    }
+
+    /// Insert `new_stream` into `self.aux_streams`, or merge `surviving` voices
+    /// into an already-present `AuxStream` for the same `device_id` if another
+    /// thread opened one concurrently.  Falls `surviving` back into `self.voices`
+    /// if `aux_streams` is poisoned or a target pool push fails.
+    fn insert_or_merge_reopened_aux(
+        &self,
+        new_stream: AuxStream,
+        surviving: Vec<Arc<Voice>>,
+    ) {
+        let mut unused_new: Option<AuxStream> = None;
+        let mut fallback: Vec<Arc<Voice>> = Vec::new();
+        match self.aux_streams.lock() {
+            Ok(mut aux) => {
+                let target_idx = if let Some(idx) = aux
+                    .iter()
+                    .position(|s| s.device_id == new_stream.device_id)
+                {
+                    aux[idx].retired = false;
+                    unused_new = Some(new_stream);
+                    idx
+                } else {
+                    aux.push(new_stream);
+                    aux.len() - 1
+                };
+
+                let target_ch = aux[target_idx].channels;
+                let mut pushed = Vec::with_capacity(surviving.len());
+                for v in surviving {
+                    let (is_matrix, highest) = inspect_pre_submit_bounds(&v);
+                    let oob = highest.is_some_and(|h| h >= target_ch as usize);
+                    v.uses_matrix
+                        .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+                    v.out_of_bounds
+                        .store(oob, std::sync::atomic::Ordering::Relaxed);
+                    match aux[target_idx].voices.push(Arc::clone(&v)) {
+                        Ok(()) => pushed.push((v, is_matrix, highest)),
+                        Err(v) => fallback.push(v),
+                    }
+                }
+                for (v, is_matrix, highest) in pushed {
+                    self.apply_channel_bounds_alert_with_aux(
+                        &v, target_ch, is_matrix, highest, &aux,
+                    );
+                }
+            }
+            Err(_) => {
+                drop(new_stream);
+                fallback = surviving;
+            }
+        }
+        drop(unused_new);
+        if !fallback.is_empty() {
+            self.rescue_voices_to_main(fallback);
+        }
+    }
+
+    /// Rescue surviving voices from a dead/retired aux stream into `self.voices`
+    /// and re-evaluate channel bounds against `self.output_channels()`.
+    fn rescue_voices_to_main(&self, voices: Vec<Arc<Voice>>) -> usize {
+        let main_ch = self.output_channels();
+        let mut pushed = Vec::with_capacity(voices.len());
+        for v in voices {
+            let (is_matrix, highest) = inspect_pre_submit_bounds(&v);
+            let oob = highest.is_some_and(|h| h >= main_ch as usize);
+            v.uses_matrix
+                .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+            v.out_of_bounds
+                .store(oob, std::sync::atomic::Ordering::Relaxed);
+            if self.voices.push(Arc::clone(&v)).is_ok() {
+                pushed.push((v, is_matrix, highest));
+            }
+        }
+        let count = pushed.len();
+        for (v, is_matrix, highest) in pushed {
+            self.apply_channel_bounds_alert(&v, main_ch, is_matrix, highest);
+        }
+        count
+    }
+
+    /// Return whether any active (`!Stopped && !Idle`) voice across `self.voices`
+    /// and `self.aux_streams` (without holding nested pool locks) shares
+    /// `patch_id` with routing mode `is_matrix` and `out_of_bounds == true`.
+    fn has_active_oob_voice(
+        &self,
+        exclude_voice_id: Option<VoiceId>,
+        patch_id: Option<Uuid>,
+        is_matrix: bool,
+    ) -> bool {
+        if self.voices.with(|pool| pool_has_oob_voice(pool, exclude_voice_id, patch_id, is_matrix)).unwrap_or(false) {
+            return true;
+        }
+        if let Ok(aux) = self.aux_streams.lock() {
+            for s in aux.iter() {
+                if s.voices.with(|pool| pool_has_oob_voice(pool, exclude_voice_id, patch_id, is_matrix)).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Same as [`Self::has_active_oob_voice`] when `self.aux_streams` is already
+    /// locked by the caller.
+    fn has_active_oob_voice_with_aux(
+        &self,
+        exclude_voice_id: Option<VoiceId>,
+        patch_id: Option<Uuid>,
+        is_matrix: bool,
+        aux: &[AuxStream],
+    ) -> bool {
+        if self.voices.with(|pool| pool_has_oob_voice(pool, exclude_voice_id, patch_id, is_matrix)).unwrap_or(false) {
+            return true;
+        }
+        for s in aux.iter() {
+            if s.voices.with(|pool| pool_has_oob_voice(pool, exclude_voice_id, patch_id, is_matrix)).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Apply scoped channel-bounds health alert for `voice` against `device_channels`.
+    /// Scans across both `self.voices` and `self.aux_streams` without holding
+    /// nested pool locks simultaneously before clearing `output-patch-channels:*`.
+    fn apply_channel_bounds_alert(
+        &self,
+        voice: &Voice,
+        device_channels: u32,
+        is_matrix: bool,
+        highest: Option<usize>,
+    ) {
+        let oob = highest.is_some_and(|h| h >= device_channels as usize);
+        voice
+            .uses_matrix
+            .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+        voice
+            .out_of_bounds
+            .store(oob, std::sync::atomic::Ordering::Relaxed);
+
+        let key = patch_channel_alert_key(voice.patch_id, is_matrix);
+        if oob {
+            let ch_num = highest.unwrap_or(0) + 1;
+            let kind = if is_matrix { "level matrix" } else { "Output Patch" };
             crate::health::set(crate::health::HealthAlert::new(
-                "output-patch-channels",
+                key,
                 crate::health::HealthLevel::Warning,
                 format!(
-                    "Cue routed to output channel {} but the device has only {} — audio is dropped. Fix the Output Patch channels.",
-                    highest + 1,
-                    device_channels
+                    "Cue routed to output channel {} but the device has only {} — audio is dropped. Fix the {} channels.",
+                    ch_num, device_channels, kind
                 ),
             ));
-        } else {
-            crate::health::clear("output-patch-channels");
+        } else if !self.has_active_oob_voice(Some(voice.id), voice.patch_id, is_matrix) {
+            crate::health::clear(&key);
         }
+    }
+
+    /// Same as [`Self::apply_channel_bounds_alert`] when `self.aux_streams` is
+    /// already locked by the caller.
+    fn apply_channel_bounds_alert_with_aux(
+        &self,
+        voice: &Voice,
+        device_channels: u32,
+        is_matrix: bool,
+        highest: Option<usize>,
+        aux: &[AuxStream],
+    ) {
+        let oob = highest.is_some_and(|h| h >= device_channels as usize);
+        voice
+            .uses_matrix
+            .store(is_matrix, std::sync::atomic::Ordering::Relaxed);
+        voice
+            .out_of_bounds
+            .store(oob, std::sync::atomic::Ordering::Relaxed);
+
+        let key = patch_channel_alert_key(voice.patch_id, is_matrix);
+        if oob {
+            let ch_num = highest.unwrap_or(0) + 1;
+            let kind = if is_matrix { "level matrix" } else { "Output Patch" };
+            crate::health::set(crate::health::HealthAlert::new(
+                key,
+                crate::health::HealthLevel::Warning,
+                format!(
+                    "Cue routed to output channel {} but the device has only {} — audio is dropped. Fix the {} channels.",
+                    ch_num, device_channels, kind
+                ),
+            ));
+        } else if !self.has_active_oob_voice_with_aux(Some(voice.id), voice.patch_id, is_matrix, aux) {
+            crate::health::clear(&key);
+        }
+    }
+
+    /// Find `voice_id` across main/aux pools and return `(voice, stream_channels)`
+    /// after releasing all pool and `aux_streams` locks.
+    fn find_voice_with_channels(&self, voice_id: VoiceId) -> Option<(Arc<Voice>, u32)> {
+        if let Some(Some(v)) = self
+            .voices
+            .with(|pool| pool.iter().find(|v| v.id == voice_id).cloned())
+        {
+            return Some((v, self.output_channels()));
+        }
+        if let Ok(aux) = self.aux_streams.lock() {
+            for s in aux.iter() {
+                if let Some(Some(v)) = s
+                    .voices
+                    .with(|pool| pool.iter().find(|v| v.id == voice_id).cloned())
+                {
+                    return Some((v, s.channels));
+                }
+            }
+        }
+        None
     }
 
     /// Run `f` on the voice with `voice_id`, searching the main pool then
@@ -1081,9 +1994,9 @@ impl AudioEngine {
             feeds.retain(|f| in_use.contains(&f.id));
         }
 
-        // Aux pools: same sweep.  A healthy aux stream stays open even when
-        // idle (zero device-open latency on the next GO); a failed one is
-        // dropped once empty so the next GO retries a fresh open.
+        // Aux pools: same sweep.  A healthy, active aux stream stays open even
+        // when idle (zero device-open latency on the next GO); a failed or
+        // retired stream is dropped once empty.
         if let Ok(mut aux) = self.aux_streams.lock() {
             for s in aux.iter() {
                 s.voices
@@ -1092,7 +2005,7 @@ impl AudioEngine {
             aux.retain(|s| {
                 let empty = s.voices.with(|p| p.is_empty()).unwrap_or(true);
                 let failed = s.failed.load(std::sync::atomic::Ordering::Relaxed);
-                !(failed && empty)
+                !((failed || s.retired) && empty)
             });
         }
     }
@@ -1256,14 +2169,9 @@ fn open_stream_inner(
 
     // Buffer size: apply Fixed on all backends except ASIO (which uses its own
     // control panel) and WASAPI Shared (where Windows owns the engine period and
-    // ignores the hint).  This makes the user-configured buffer_size effective on
-    // macOS (CoreAudio) and Linux (ALSA/PipeWire) — previously they always got
-    // the OS default (typically 256-1024 samples), causing high Mic Cue latency
-    // even when the operator had set 64 samples in Preferences.
-    let buf_size = match config.backend {
-        AudioBackend::Asio | AudioBackend::WasapiShared => cpal::BufferSize::Default,
-        _ => cpal::BufferSize::Fixed(config.buffer_size),
-    };
+    // ignores the hint).  Zero always maps to OS Default because cpal rejects
+    // `Fixed(0)` with `InvalidInput`.
+    let buf_size = select_buffer_size(config.backend, config.buffer_size);
 
     let stream_cfg = StreamConfig {
         channels,
@@ -1283,18 +2191,19 @@ fn open_stream_inner(
     let (mut status_prod, status_cons) = HeapRb::<AudioStatus>::new(RING_CAPACITY).split();
 
     // Throttled error callback: log at most once per second, signal stream_failed
-    // on the first DeviceNotAvailable so the watchdog can switch devices quickly.
+    // on fatal stream/device loss so the watchdog can switch devices quickly.
     let make_err_fn = {
         let last_log  = Arc::new(std::sync::atomic::AtomicU64::new(0));
         move || {
             let last_log2  = Arc::clone(&last_log);
             let failed2    = Arc::clone(&stream_failed);
             move |err: cpal::Error| {
-                // Only DeviceNotAvailable is truly fatal (device pulled or
-                // exclusively grabbed).  Other kinds cover recoverable ALSA
-                // errors (e.g. Xrun, POLLERR) that should not trigger the
-                // watchdog restart.
-                if matches!(err.kind(), cpal::ErrorKind::DeviceNotAvailable) {
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::DeviceNotAvailable
+                        | cpal::ErrorKind::StreamInvalidated
+                        | cpal::ErrorKind::HostUnavailable
+                ) {
                     failed2.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let now = std::time::SystemTime::now()
@@ -1309,25 +2218,12 @@ fn open_stream_inner(
         }
     };
 
-    // Both formats mix **full-width** (all device channels) so Output Patch
-    // channel routing reaches every physical output — essential on ASIO where
-    // one driver exposes all of the interface's outs.  Unpatched voices are
-    // shifted to `pair_offset` at submission (see `play_voice`), not here.
+    // Mix **full-width** (all device channels) so Output Patch channel routing
+    // reaches every physical output.  Handles F32, I32, I16 natively and falls
+    // back to F32 (WASAPI AUTOCONVERTPCM) for other formats such as I24/F64.
     let stream = match default_config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            stream_cfg,
-            move |data: &mut [f32], _| {
-                cb_callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                cb_period.store((data.len() / total_ch) as u32, std::sync::atomic::Ordering::Relaxed);
-                fill_buffer(data, total_ch, sample_rate, &cb_voices, &cb_feeds, &mut cmd_cons, &mut status_prod, &cb_mg, &cb_period);
-            },
-            make_err_fn(),
-            None,
-        )?,
         cpal::SampleFormat::I32 => {
-            // Pre-allocate a full-width f32 scratch — no alloc inside the RT
-            // callback (4096 frames covers every period cpal will request).
-            let scratch_len = (config.buffer_size as usize).max(4096) * total_ch;
+            let scratch_len = (config.buffer_size as usize).max(8192) * total_ch;
             let mut scratch = vec![0.0f32; scratch_len].into_boxed_slice();
             device.build_output_stream(
                 stream_cfg,
@@ -1337,15 +2233,51 @@ fn open_stream_inner(
                     cb_period.store(frames as u32, std::sync::atomic::Ordering::Relaxed);
                     let n = (frames * total_ch).min(scratch.len());
                     fill_buffer(&mut scratch[..n], total_ch, sample_rate, &cb_voices, &cb_feeds, &mut cmd_cons, &mut status_prod, &cb_mg, &cb_period);
-                    for (dst, src) in data.iter_mut().zip(scratch[..n].iter()) {
+                    for (dst, src) in data[..n].iter_mut().zip(scratch[..n].iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                    }
+                    if n < data.len() {
+                        data[n..].fill(0);
                     }
                 },
                 make_err_fn(),
                 None,
             )?
         }
-        fmt => return Err(anyhow!("Unsupported sample format: {fmt:?}")),
+        cpal::SampleFormat::I16 => {
+            let scratch_len = (config.buffer_size as usize).max(8192) * total_ch;
+            let mut scratch = vec![0.0f32; scratch_len].into_boxed_slice();
+            device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [i16], _| {
+                    cb_callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let frames = data.len() / total_ch;
+                    cb_period.store(frames as u32, std::sync::atomic::Ordering::Relaxed);
+                    let n = (frames * total_ch).min(scratch.len());
+                    fill_buffer(&mut scratch[..n], total_ch, sample_rate, &cb_voices, &cb_feeds, &mut cmd_cons, &mut status_prod, &cb_mg, &cb_period);
+                    for (dst, src) in data[..n].iter_mut().zip(scratch[..n].iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    }
+                    if n < data.len() {
+                        data[n..].fill(0);
+                    }
+                },
+                make_err_fn(),
+                None,
+            )?
+        }
+        _ => {
+            device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [f32], _| {
+                    cb_callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cb_period.store((data.len() / total_ch) as u32, std::sync::atomic::Ordering::Relaxed);
+                    fill_buffer(data, total_ch, sample_rate, &cb_voices, &cb_feeds, &mut cmd_cons, &mut status_prod, &cb_mg, &cb_period);
+                },
+                make_err_fn(),
+                None,
+            )?
+        }
     };
 
     stream.play()?;
@@ -1368,6 +2300,76 @@ fn open_stream_inner(
     })
 }
 
+/// Scoped alert key for an Output Patch device fallback at GO time.
+fn patch_device_alert_key(device_id: &str) -> String {
+    format!("output-patch-device:{device_id}")
+}
+
+/// Scoped alert key for an aux device mid-playback disconnect.
+fn aux_device_alert_key(device_id: &str) -> String {
+    format!("aux-device:{device_id}")
+}
+
+/// Scoped alert key for channel-bounds warnings, partitioned by patch and routing mode.
+fn patch_channel_alert_key(patch_id: Option<Uuid>, is_matrix: bool) -> String {
+    match (patch_id, is_matrix) {
+        (Some(id), true) => format!("output-patch-channels:matrix:{id}"),
+        (Some(id), false) => format!("output-patch-channels:patch:{id}"),
+        (None, true) => "output-patch-channels:matrix:main".to_string(),
+        (None, false) => "output-patch-channels:main".to_string(),
+    }
+}
+
+/// Check if a single voice slice contains an active out-of-bounds voice for
+/// `(patch_id, is_matrix)` excluding `exclude_voice_id`.
+fn pool_has_oob_voice(
+    pool: &[Arc<Voice>],
+    exclude_voice_id: Option<VoiceId>,
+    patch_id: Option<Uuid>,
+    is_matrix: bool,
+) -> bool {
+    pool.iter().any(|v| {
+        Some(v.id) != exclude_voice_id
+            && !matches!(v.voice_state(), VoiceState::Stopped | VoiceState::Idle)
+            && v.patch_id == patch_id
+            && v.uses_matrix.load(std::sync::atomic::Ordering::Relaxed) == is_matrix
+            && v.out_of_bounds.load(std::sync::atomic::Ordering::Relaxed)
+    })
+}
+
+/// Inspect a voice's active channel routing *before* it is published to a RT pool.
+/// Also initializes `voice.matrix_active_mask` to match `voice.inner.level_matrix`.
+///
+/// Returns `(uses_matrix, highest_zero_based_channel)` where `None` means an
+/// all-silent `LevelMatrix` (`width == 0`) that writes to zero output channels.
+fn inspect_pre_submit_bounds(voice: &Voice) -> (bool, Option<usize>) {
+    // SAFETY: called only before the voice is shared with a running RT pool
+    // (or after its dead stream has been dropped).
+    if let Some(matrix) = unsafe { &*voice.inner.level_matrix.get() } {
+        let mask = matrix.active_mask();
+        voice
+            .matrix_active_mask
+            .store(mask, std::sync::atomic::Ordering::Relaxed);
+        let highest = crate::engine::voice::LevelMatrix::highest_output_from_mask(mask);
+        (true, highest)
+    } else {
+        voice
+            .matrix_active_mask
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        (false, Some(voice.out_l.max(voice.out_r)))
+    }
+}
+
+/// Select `cpal::BufferSize` for the given backend and configured frame size.
+fn select_buffer_size(backend: crate::preferences::AudioBackend, buffer_size: u32) -> cpal::BufferSize {
+    use crate::preferences::AudioBackend;
+    match backend {
+        AudioBackend::Asio | AudioBackend::WasapiShared => cpal::BufferSize::Default,
+        _ if buffer_size == 0 => cpal::BufferSize::Default,
+        _ => cpal::BufferSize::Fixed(buffer_size),
+    }
+}
+
 /// Pure routing decision: does an explicitly-requested patch device match the
 /// device the main stream is open on?  `main` is the main stream's device id
 /// (`None` = system default, compared via `default_dev`).
@@ -1387,6 +2389,7 @@ fn resolves_to_main_device(requested: &str, main: Option<&str>, default_dev: Opt
 /// and the shared master gain so the master fader applies everywhere.
 fn open_aux_stream(
     device_id: &str,
+    device_name: &str,
     buffer_size: u32,
     master_gain: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<AuxStream> {
@@ -1412,6 +2415,7 @@ fn open_aux_stream(
     let voices = VoicePool::new();
     let feeds: Arc<Mutex<Vec<InputFeed>>> = Arc::new(Mutex::new(Vec::new()));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callbacks = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let sr = open_stream_inner(
         &config,
@@ -1420,17 +2424,23 @@ fn open_aux_stream(
         master_gain,
         Arc::new(std::sync::atomic::AtomicU32::new(256)),
         Arc::clone(&failed),
-        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::clone(&callbacks),
     )?;
 
     Ok(AuxStream {
         device_id: device_id.to_string(),
+        device_name: device_name.to_string(),
         channels: sr.channels,
         voices,
         cmd_prod: sr.cmd_prod,
         status_cons: sr.status_cons,
         failed,
-        _stream: sr.stream,
+        callbacks,
+        last_watchdog_callbacks: 0,
+        opened_at: std::time::Instant::now(),
+        retired: false,
+        is_offline: false,
+        _stream: Some(sr.stream),
     })
 }
 
@@ -1517,18 +2527,23 @@ fn fill_buffer(
         let rate = voice.inner.rate() as f64
             * (voice.sample_rate as f64 / output_sample_rate as f64);
 
-        // Maintain frame position as f64 for accurate sub-frame interpolation.
-        // The fractional part is lost at callback boundaries (≤ 1 sample / ~22 µs
-        // at 44 100 Hz), which is inaudible.
-        let mut frame_pos_f = voice.frame_pos.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        // Maintain full fractional frame position across callback boundaries so
+        // non-integer sample-rate ratios and user rates never lose sub-frame phase.
+        let mut frame_pos_f = voice.fractional_frame();
 
         // SAFETY: `fade` is only mutated from this callback; VoiceInner docs
         // establish the single-writer invariant.
         let fade_ptr = voice.inner.fade.get();
 
-        // SAFETY: `end_frame` is written once before the voice is submitted.
+        // SAFETY: `end_frame` is written once before submission or via `SetTrim`
+        // inside this callback; `end_frame_atomic` mirrors it for non-RT reads.
+        let start_frame = voice.inner.start_frame().min(total_frames);
         let end_frame_val: Option<u64> = unsafe { *voice.inner.end_frame.get() };
-        let end = end_frame_val.unwrap_or(u64::MAX);
+        let end_atom = voice
+            .inner
+            .end_frame_atomic
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let end = end_frame_val.unwrap_or(end_atom).min(total_frames);
 
         // SAFETY: `slices` is written once before submission; `current` /
         // `remaining` are mutated only from this callback (single-writer).
@@ -1606,11 +2621,12 @@ fn fill_buffer(
                 }
             } else if int_pos >= end || int_pos >= total_frames {
                 let loops = voice.inner.loops_remaining.load(std::sync::atomic::Ordering::Relaxed);
-                if loops > 0 {
+                if loops > 0 && start_frame < end {
                     if loops != u32::MAX {
                         voice.inner.loops_remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    frame_pos_f = 0.0;
+                    voice.inner.loops_completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    frame_pos_f = start_frame as f64;
                 } else {
                     voice.set_stopped();
                     let _ = status_prod.try_push(AudioStatus::Completed { voice_id: voice.id });
@@ -1669,8 +2685,8 @@ fn fill_buffer(
             frame_pos_f += rate;
         }
 
-        // Store integer floor; sub-frame precision is re-established each callback.
-        voice.frame_pos.store(frame_pos_f as u64, std::sync::atomic::Ordering::Relaxed);
+        // Store integer floor into frame_pos and preserve sub-frame remainder.
+        voice.store_fractional_frame(frame_pos_f);
 
         accumulate_peaks(voice, voice_peak_l, voice_peak_r, &mut peak_l, &mut peak_r, &mut patch_peaks);
     }
@@ -1877,6 +2893,14 @@ fn apply_command(
                 }
             }
         }
+        AudioCommand::SetLevelMatrix { voice_id, mut matrix } => {
+            if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
+                matrix.recompute_width();
+                // SAFETY: `level_matrix` is only mutated here, from the
+                // single callback thread.
+                unsafe { *v.inner.level_matrix.get() = Some(matrix) };
+            }
+        }
         AudioCommand::ClearLevelMatrix { voice_id } => {
             if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
                 // SAFETY: as above — single-writer, inside the callback.
@@ -1917,6 +2941,29 @@ fn apply_command(
         AudioCommand::Seek { voice_id, frame_pos } => {
             if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
                 v.frame_pos.store(frame_pos, std::sync::atomic::Ordering::Relaxed);
+                v.subframe_bits.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        AudioCommand::SetTrim {
+            voice_id,
+            start_frame,
+            end_frame,
+            loops_remaining,
+            rate,
+        } => {
+            if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
+                v.inner.set_start_frame(start_frame);
+                v.inner.set_end_frame_atomic(end_frame);
+                // SAFETY: `end_frame` is only mutated on this single RT callback thread.
+                unsafe {
+                    *v.inner.end_frame.get() = end_frame;
+                }
+                v.inner
+                    .loops_remaining
+                    .store(loops_remaining, std::sync::atomic::Ordering::Relaxed);
+                if rate.is_finite() && rate > 0.0 {
+                    v.inner.set_rate(rate);
+                }
             }
         }
         AudioCommand::Devamp { voice_id, stop_at_end } => {
@@ -2185,6 +3232,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trimmed_loop_wraps_to_start_frame_and_stops_at_end_frame() {
+        // 1,000-frame voice trimmed to [200..400) with loop_count = 2 (3 passes of 200 frames = 600 frames).
+        let voice = make_voice(1_000, 2, 48_000, 1.0);
+        let id = voice.id;
+        voice.inner.set_start_frame(200);
+        voice.inner.set_end_frame_atomic(Some(400));
+        unsafe { *voice.inner.end_frame.get() = Some(400) };
+        voice.frame_pos.store(200, std::sync::atomic::Ordering::Relaxed);
+        voice.inner.loops_remaining.store(2, std::sync::atomic::Ordering::Relaxed);
+        let pool = rt_pool(vec![Arc::clone(&voice)]);
+
+        // Block 1 (256 frames): plays [200..400) (200 frames), wraps to 200 ( NOT 0! ),
+        // and plays 56 more frames -> lands at 256.
+        let statuses1 = run_block(&pool, None);
+        assert!(statuses1.iter().all(|s| !matches!(s, AudioStatus::Completed { .. })));
+        assert_eq!(voice.inner.loops_remaining.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(voice.inner.loops_completed.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(voice.current_frame(), 256, "loop must wrap to start_frame=200, not 0");
+
+        // Block 2 (256 frames): plays [256..400) (144 frames), wraps to 200 (loops_remaining -> 0),
+        // and plays 112 more frames -> lands at 312.
+        let statuses2 = run_block(&pool, None);
+        assert!(statuses2.iter().all(|s| !matches!(s, AudioStatus::Completed { .. })));
+        assert_eq!(voice.inner.loops_remaining.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(voice.inner.loops_completed.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(voice.current_frame(), 312);
+
+        // Block 3 (256 frames): plays [312..400) (88 frames), hits end_frame=400 with loops_remaining=0 -> stops!
+        let statuses3 = run_block(&pool, None);
+        assert_eq!(voice.voice_state(), VoiceState::Stopped);
+        assert_eq!(voice.current_frame(), 400);
+        assert!(
+            statuses3.iter().any(|s| matches!(s, AudioStatus::Completed { voice_id } if *voice_id == id)),
+            "must emit Completed after final trimmed loop pass"
+        );
+    }
+
+    #[test]
+    fn voice_timing_and_live_set_trim_reflect_trimmed_countdown() {
+        let (engine, mut sink) = AudioEngine::new_offline(48_000, 2, Some("main"));
+        // 60s file @ 48 kHz = 2,880,000 frames; trimmed to [10s..25s) = [480,000..1,200,000) with 1 loop (2 passes = 30s).
+        let samples = Arc::new(vec![0.25f32; 2_880_000 * 2]);
+        let voice = Voice::new(samples, 2, 48_000, 1.0, 0.0);
+        voice.inner.set_start_frame(480_000);
+        voice.inner.set_end_frame_atomic(Some(1_200_000));
+        unsafe { *voice.inner.end_frame.get() = Some(1_200_000) };
+        voice.frame_pos.store(480_000, std::sync::atomic::Ordering::Relaxed);
+        voice.inner.loops_remaining.store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let vid = engine.play_voice(voice).unwrap();
+        let snap0 = engine.voice_timing(vid).unwrap();
+        assert_eq!(snap0.media_pos_ms, 10_000);
+        assert_eq!(snap0.pass_duration_ms, 15_000);
+        assert_eq!(snap0.pass_remaining_ms, 15_000);
+        assert_eq!(snap0.remaining_ms, Some(30_000));
+
+        // Advance 5 seconds (240,000 frames).
+        let _ = sink.render_frames(240_000);
+        let snap1 = engine.voice_timing(vid).unwrap();
+        assert_eq!(snap1.media_pos_ms, 15_000);
+        assert_eq!(snap1.clip_elapsed_ms, 5_000);
+        assert_eq!(snap1.pass_remaining_ms, 10_000);
+        assert_eq!(snap1.remaining_ms, Some(25_000));
+
+        // Live-update trim via SetTrim to [10s..20s) with 0 loops remaining.
+        engine.set_voice_trim(vid, 480_000, Some(960_000), 0, 1.0).unwrap();
+        let _ = sink.render_frames(48); // process SetTrim command
+        let snap2 = engine.voice_timing(vid).unwrap();
+        assert_eq!(snap2.pass_duration_ms, 10_000);
+        assert!((snap2.remaining_ms.unwrap() as i64 - 5_000).abs() <= 2);
+    }
+
     /// Install a slice program on a not-yet-running voice (test-side stand-in
     /// for the AudioCue GO path).
     fn set_slices(voice: &Arc<Voice>, segs: &[(u64, u64, u32)]) {
@@ -2411,5 +3531,580 @@ mod tests {
             engine.audio_health().desired_device.as_deref(),
             Some("Focusrite Scarlett"),
         );
+    }
+
+    static TEST_HEALTH_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_test_health_keys() {
+        for alert in crate::health::snapshot() {
+            if alert.key.starts_with("output-patch-") || alert.key.starts_with("aux-device:") {
+                crate::health::clear(&alert.key);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_callback_fractional_phase_accumulates_without_drift() {
+        // 3000 x 64-frame blocks = 192,000 output frames (4.0 s at 48 kHz).
+        // 44.1 kHz source on 48 kHz output must consume ~176,400 frames;
+        // before the fix, per-block truncation lost 0.8 frames/block = 2,400 frames!
+        let voice = make_voice(300_000, 2, 44_100, 1.0);
+        let pool = rt_pool(vec![Arc::clone(&voice)]);
+        let feeds: Arc<Mutex<Vec<InputFeed>>> = Arc::new(Mutex::new(Vec::new()));
+        let (mut cmd_prod, mut cmd_cons) = HeapRb::<AudioCommand>::new(16).split();
+        let (mut status_prod, _) = HeapRb::<AudioStatus>::new(16).split();
+        let master = Arc::new(std::sync::atomic::AtomicU32::new(f32::to_bits(1.0)));
+        let period = Arc::new(std::sync::atomic::AtomicU32::new(64));
+        let mut out = vec![0.0f32; 64 * 2];
+
+        for _ in 0..3_000 {
+            fill_buffer(&mut out, 2, 48_000, &pool, &feeds, &mut cmd_cons, &mut status_prod, &master, &period);
+        }
+        assert_frame_pos(
+            voice.current_frame(),
+            176_400,
+            "3000 x 64-frame callbacks (44.1k -> 48k)",
+        );
+
+        // Non-power-of-two user rate (0.75) across 1,000 x 51-frame blocks = 51,000 * 0.75 = 38,250.
+        let v_rate = make_voice(100_000, 2, 48_000, 0.75);
+        let pool_rate = rt_pool(vec![Arc::clone(&v_rate)]);
+        let mut out_51 = vec![0.0f32; 51 * 2];
+        for _ in 0..1_000 {
+            fill_buffer(&mut out_51, 2, 48_000, &pool_rate, &feeds, &mut cmd_cons, &mut status_prod, &master, &period);
+        }
+        assert_frame_pos(
+            v_rate.current_frame(),
+            38_250,
+            "1000 x 51-frame callbacks at rate=0.75",
+        );
+
+        // Seek must clear sub-frame remainder cleanly.
+        cmd_prod
+            .try_push(AudioCommand::Seek {
+                voice_id: v_rate.id,
+                frame_pos: 1_000,
+            })
+            .unwrap();
+        fill_buffer(&mut out_51, 2, 48_000, &pool_rate, &feeds, &mut cmd_cons, &mut status_prod, &master, &period);
+        // 1000 + 51 * 0.75 = 1038.25
+        assert_frame_pos(v_rate.current_frame(), 1_038, "seek resets subframe phase");
+        assert!(
+            (v_rate.fractional_frame() - 1_038.25).abs() < 1e-3,
+            "fractional remainder after seek+51*0.75: {}",
+            v_rate.fractional_frame()
+        );
+    }
+
+    #[test]
+    fn pause_voice_broadcasts_to_aux_stream_and_freezes_playback() {
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let mut aux_sink = engine.attach_offline_aux("dev-aux", 48_000, 2);
+
+        let v_main = make_tone_voice(48_000, 48_000);
+        let vid_main = engine.play_voice_routed(
+            Arc::try_unwrap(v_main).ok().expect("sole ref"),
+            Some("dev-main"),
+        ).unwrap();
+
+        let v_aux = make_tone_voice(48_000, 48_000);
+        let vid_aux = engine.play_voice_routed(
+            Arc::try_unwrap(v_aux).ok().expect("sole ref"),
+            Some("dev-aux"),
+        ).unwrap();
+
+        let out_m1 = main_sink.render_frames(128);
+        let out_a1 = aux_sink.render_frames(128);
+        assert!(out_m1.iter().any(|s| s.abs() > 0.1));
+        assert!(out_a1.iter().any(|s| s.abs() > 0.1));
+
+        // Pause aux voice: aux must become silent and freeze frame_pos; main keeps playing.
+        engine.pause_voice(vid_aux).unwrap();
+        let out_m2 = main_sink.render_frames(128);
+        let out_a2 = aux_sink.render_frames(128);
+        assert!(out_m2.iter().any(|s| s.abs() > 0.1), "main must remain audible");
+        assert!(out_a2.iter().all(|s| *s == 0.0), "paused aux stream must output silence");
+        assert_eq!(engine.voice_state(vid_aux), Some(VoiceState::Paused));
+        let frozen = engine.voice_frame_pos(vid_aux).unwrap();
+
+        let out_a3 = aux_sink.render_frames(128);
+        assert!(out_a3.iter().all(|s| *s == 0.0));
+        assert_eq!(engine.voice_frame_pos(vid_aux), Some(frozen));
+        assert_eq!(engine.voice_state(vid_main), Some(VoiceState::Playing));
+
+        // Resume aux voice: audio resumes cleanly.
+        engine.resume_voice(vid_aux).unwrap();
+        let out_a4 = aux_sink.render_frames(128);
+        assert!(out_a4.iter().any(|s| s.abs() > 0.1), "resumed aux must play again");
+        assert_eq!(engine.voice_state(vid_aux), Some(VoiceState::Playing));
+        assert!(engine.voice_frame_pos(vid_aux).unwrap() > frozen);
+    }
+
+    #[test]
+    fn matrix_channel_bounds_and_scoped_alert_retention() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, _main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let _aux = engine.attach_offline_aux("dev-aux", 48_000, 8);
+
+        let patch_a = Uuid::new_v4();
+        let patch_b = Uuid::new_v4();
+
+        // 1. Voice with out_l=0, out_r=1 and a LevelMatrix routing to ch 5 on 2-ch main -> alert!
+        let mut v_a = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        v_a.patched = true;
+        v_a.patch_id = Some(patch_a);
+        let mut mat_oob = vec![vec![0.0_f32; 8]; 2];
+        mat_oob[0][5] = 1.0;
+        unsafe {
+            *v_a.inner.level_matrix.get() = crate::engine::voice::LevelMatrix::new(&mat_oob);
+        }
+        let vid_a = engine.play_voice_routed(v_a, Some("dev-main")).unwrap();
+        let key_a_matrix = patch_channel_alert_key(Some(patch_a), true);
+        assert!(
+            crate::health::snapshot().iter().any(|a| a.key == key_a_matrix),
+            "matrix ch 5 on 2ch device must raise {key_a_matrix}"
+        );
+
+        // 2. Healthy cue on Patch B (aux 8ch) must NOT clobber Patch A's matrix alert.
+        let mut v_b = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        v_b.patched = true;
+        v_b.patch_id = Some(patch_b);
+        v_b.out_l = 0;
+        v_b.out_r = 1;
+        engine.play_voice_routed(v_b, Some("dev-aux")).unwrap();
+        assert!(
+            crate::health::snapshot().iter().any(|a| a.key == key_a_matrix),
+            "healthy sibling cue must not clear {key_a_matrix}"
+        );
+
+        // 3. Healthy cue on SAME Patch A while broken voice is still active must keep alert.
+        let mut v_a_healthy = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        v_a_healthy.patched = true;
+        v_a_healthy.patch_id = Some(patch_a);
+        unsafe {
+            *v_a_healthy.inner.level_matrix.get() = Some(crate::engine::voice::LevelMatrix::silent());
+        }
+        engine.play_voice_routed(v_a_healthy, Some("dev-main")).unwrap();
+        assert!(
+            crate::health::snapshot().iter().any(|a| a.key == key_a_matrix),
+            "alert must stay while broken sibling voice {vid_a} is active"
+        );
+
+        // 4. Silent matrix (width == 0) with out_l=6, out_r=7 must NOT raise alert when no broken sibling exists.
+        if let Some(v) = engine.voices.with(|p| p.iter().find(|v| v.id == vid_a).cloned()).flatten() {
+            v.set_stopped();
+        }
+        engine.gc_voices();
+        let mut v_silent = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        v_silent.patched = true;
+        v_silent.patch_id = Some(patch_a);
+        v_silent.out_l = 6;
+        v_silent.out_r = 7;
+        unsafe {
+            *v_silent.inner.level_matrix.get() = Some(crate::engine::voice::LevelMatrix::silent());
+        }
+        engine.play_voice_routed(v_silent, Some("dev-main")).unwrap();
+        assert!(
+            !crate::health::snapshot().iter().any(|a| a.key == key_a_matrix),
+            "silent matrix with no active broken sibling must clear {key_a_matrix}"
+        );
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn select_buffer_size_guards_zero_for_wasapi_exclusive() {
+        use crate::preferences::AudioBackend;
+        assert!(matches!(
+            select_buffer_size(AudioBackend::WasapiExclusive, 0),
+            cpal::BufferSize::Default
+        ));
+        assert!(matches!(
+            select_buffer_size(AudioBackend::WasapiExclusive, 128),
+            cpal::BufferSize::Fixed(128)
+        ));
+        assert!(matches!(
+            select_buffer_size(AudioBackend::WasapiShared, 128),
+            cpal::BufferSize::Default
+        ));
+    }
+
+    #[test]
+    fn reconcile_and_check_aux_streams_preserve_active_and_handle_disconnect() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let mut aux1 = engine.attach_offline_aux("dev-1", 48_000, 2);
+        let mut aux2 = engine.attach_offline_aux("dev-2", 48_000, 2);
+
+        let v1 = Voice::new(Arc::new(vec![0.4f32; 2048 * 2]), 2, 48_000, 1.0, 0.0);
+        let vid1 = engine.play_voice_routed(v1, Some("dev-1")).unwrap();
+        let v2 = Voice::new(Arc::new(vec![0.6f32; 2048 * 2]), 2, 48_000, 1.0, 0.0);
+        let vid2 = engine.play_voice_routed(v2, Some("dev-2")).unwrap();
+
+        assert!(aux1.render_frames(64).iter().any(|s| s.abs() > 0.1));
+        assert!(aux2.render_frames(64).iter().any(|s| s.abs() > 0.1));
+
+        // Retire dev-1 while active voice is playing; keep dev-2 active.
+        engine.reconcile_aux_streams(&["dev-2".to_string()]);
+        assert_eq!(engine.aux_stream_retired("dev-1"), Some(true));
+        assert_eq!(engine.aux_stream_retired("dev-2"), Some(false));
+        assert_eq!(engine.voice_state(vid1), Some(VoiceState::Playing));
+        assert_eq!(engine.voice_state(vid2), Some(VoiceState::Playing));
+
+        // Simulate disconnect on dev-2 mid-playback; check_aux_streams must detect it
+        // even with active voice inside and fall the voice back to main.
+        aux2.mark_failed();
+        let updates = engine.check_aux_streams();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            &updates[0],
+            AuxHealthUpdate::Lost { device_id, voices_fell_back: 1, .. } if device_id == "dev-2"
+        ));
+        assert!(
+            main_sink.render_frames(64).iter().any(|s| s.abs() > 0.1),
+            "surviving voice from failed aux must play on main"
+        );
+
+        // Once vid1 stops, gc_voices reaps retired dev-1.
+        engine.stop_voice(vid1, 0, FadeCurve::Linear).unwrap();
+        aux1.render_frames(64);
+        engine.gc_voices();
+        assert!(!engine.active_aux_devices().contains(&"dev-1".to_string()));
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn set_voice_crosspoint_tracks_mask_and_clears_oob_when_reset_to_zero() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let patch_id = Uuid::new_v4();
+        let mut v = Voice::new(Arc::new(vec![0.5f32; 2048 * 2]), 2, 48_000, 1.0, 0.0);
+        v.patched = true;
+        v.patch_id = Some(patch_id);
+        let vid = engine.play_voice_routed(v, Some("dev-main")).unwrap();
+        main_sink.render_frames(32);
+
+        let mat_key = patch_channel_alert_key(Some(patch_id), true);
+        assert!(!crate::health::snapshot().iter().any(|a| a.key == mat_key));
+
+        // Route two out-of-bounds crosspoints: ch 5 and ch 4 on a 2ch sink.
+        engine.set_voice_crosspoint(vid, 0, 5, 1.0).unwrap();
+        engine.set_voice_crosspoint(vid, 1, 4, 1.0).unwrap();
+        assert!(crate::health::snapshot().iter().any(|a| a.key == mat_key));
+
+        // Zeroing ch 5 must retain alert because ch 4 is still active & OOB.
+        engine.set_voice_crosspoint(vid, 0, 5, 0.0).unwrap();
+        assert!(
+            crate::health::snapshot().iter().any(|a| a.key == mat_key),
+            "alert must remain while crosspoint (1, 4) is still OOB"
+        );
+
+        // Zeroing ch 4 leaves zero OOB crosspoints and must clear the alert.
+        engine.set_voice_crosspoint(vid, 1, 4, 0.0).unwrap();
+        assert!(
+            !crate::health::snapshot().iter().any(|a| a.key == mat_key),
+            "resetting last OOB crosspoint to 0.0 must clear {mat_key}"
+        );
+        let oob = engine
+            .with_voice(vid, |v| v.out_of_bounds.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap();
+        assert!(!oob);
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn set_voice_crosspoint_pan_oob_to_healthy_clears_patch_alert_and_resets_oob() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let patch_id = Uuid::new_v4();
+
+        // Start in pan mode with out_r = 5 on 2ch main -> raises patch alert & out_of_bounds=true.
+        let mut v1 = Voice::new(Arc::new(vec![0.5f32; 4096 * 2]), 2, 48_000, 1.0, 0.0);
+        v1.patched = true;
+        v1.patch_id = Some(patch_id);
+        v1.out_l = 0;
+        v1.out_r = 5;
+        let vid1 = engine.play_voice_routed(v1, Some("dev-main")).unwrap();
+
+        let patch_key = patch_channel_alert_key(Some(patch_id), false);
+        let mat_key = patch_channel_alert_key(Some(patch_id), true);
+        assert!(crate::health::snapshot().iter().any(|a| a.key == patch_key));
+
+        // Switch v1 into matrix mode with healthy ch 1 -> must clear patch alert & reset out_of_bounds.
+        engine.set_voice_crosspoint(vid1, 0, 1, 1.0).unwrap();
+        assert!(
+            !crate::health::snapshot().iter().any(|a| a.key == patch_key),
+            "transitioning from pan OOB to healthy matrix crosspoint must clear {patch_key}"
+        );
+        let (uses_mat, oob) = engine
+            .with_voice(vid1, |v| {
+                (
+                    v.uses_matrix.load(std::sync::atomic::Ordering::Relaxed),
+                    v.out_of_bounds.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .unwrap();
+        assert!(uses_mat);
+        assert!(!oob, "out_of_bounds must reset on healthy pan->crosspoint transition");
+
+        // Verify v1 does not poison subsequent matrix sibling checks.
+        let mut v_sib = Voice::new(Arc::new(vec![0.5f32; 4096 * 2]), 2, 48_000, 1.0, 0.0);
+        v_sib.patched = true;
+        v_sib.patch_id = Some(patch_id);
+        let mut mat_oob = vec![vec![0.0_f32; 8]; 2];
+        mat_oob[0][5] = 1.0;
+        unsafe {
+            *v_sib.inner.level_matrix.get() = crate::engine::voice::LevelMatrix::new(&mat_oob);
+        }
+        let vid_sib = engine.play_voice_routed(v_sib, Some("dev-main")).unwrap();
+        assert!(crate::health::snapshot().iter().any(|a| a.key == mat_key));
+
+        engine.stop_voice(vid_sib, 0, FadeCurve::Linear).unwrap();
+        main_sink.render_frames(64);
+        engine.gc_voices();
+
+        let mut v_ok = Voice::new(Arc::new(vec![0.5f32; 4096 * 2]), 2, 48_000, 1.0, 0.0);
+        v_ok.patched = true;
+        v_ok.patch_id = Some(patch_id);
+        unsafe {
+            *v_ok.inner.level_matrix.get() = Some(crate::engine::voice::LevelMatrix::silent());
+        }
+        engine.play_voice_routed(v_ok, Some("dev-main")).unwrap();
+        assert!(
+            !crate::health::snapshot().iter().any(|a| a.key == mat_key),
+            "healthy matrix cue must clear {mat_key} without poisoning from v1"
+        );
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn set_voice_crosspoint_out_of_range_ignored_without_bogus_alert() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let patch_id = Uuid::new_v4();
+        let mut v = Voice::new(Arc::new(vec![0.5f32; 4096 * 2]), 2, 48_000, 1.0, 0.0);
+        v.patched = true;
+        v.patch_id = Some(patch_id);
+        let vid = engine.play_voice_routed(v, Some("dev-main")).unwrap();
+
+        // output >= MATRIX_OUTPUTS (16) and input >= MATRIX_INPUTS (2) must be no-ops.
+        engine.set_voice_crosspoint(vid, 0, 16, 1.0).unwrap();
+        engine.set_voice_crosspoint(vid, 2, 0, 1.0).unwrap();
+
+        assert!(
+            !crate::health::snapshot()
+                .iter()
+                .any(|a| a.key.starts_with("output-patch-channels:")),
+            "out-of-range crosspoint indices must not raise bogus channel alerts"
+        );
+        let (uses_mat, oob) = engine
+            .with_voice(vid, |v| {
+                (
+                    v.uses_matrix.load(std::sync::atomic::Ordering::Relaxed),
+                    v.out_of_bounds.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .unwrap();
+        assert!(!uses_mat);
+        assert!(!oob);
+
+        // Pan-mode playback must continue unaffected.
+        let pcm = main_sink.render_frames(64);
+        assert!(pcm.iter().any(|s| s.abs() > 0.1));
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn set_voice_level_matrix_some_clears_pan_alert_and_avoids_ring_saturation() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, mut main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let patch_id = Uuid::new_v4();
+        let mut v = Voice::new(Arc::new(vec![0.5f32; 4096 * 2]), 2, 48_000, 1.0, 0.0);
+        v.patched = true;
+        v.patch_id = Some(patch_id);
+        v.out_l = 0;
+        v.out_r = 5;
+        let vid = engine.play_voice_routed(v, Some("dev-main")).unwrap();
+
+        let patch_key = patch_channel_alert_key(Some(patch_id), false);
+        assert!(crate::health::snapshot().iter().any(|a| a.key == patch_key));
+
+        // Route input 0 -> output 1 only (ch 0 stays silent).
+        let healthy = crate::engine::voice::LevelMatrix::new(&[
+            vec![0.0, 1.0],
+            vec![0.0, 0.0],
+        ])
+        .unwrap();
+
+        // 30 consecutive calls without draining the ring must all succeed (1 command/call).
+        for _ in 0..30 {
+            engine.set_voice_level_matrix(vid, Some(&healthy)).unwrap();
+        }
+        assert!(
+            !crate::health::snapshot().iter().any(|a| a.key == patch_key),
+            "pan->matrix via set_voice_level_matrix(Some) must clear {patch_key}"
+        );
+        let (uses_mat, oob) = engine
+            .with_voice(vid, |v| {
+                (
+                    v.uses_matrix.load(std::sync::atomic::Ordering::Relaxed),
+                    v.out_of_bounds.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .unwrap();
+        assert!(uses_mat);
+        assert!(!oob);
+
+        // Render and verify the compact SetLevelMatrix command applied to ch 1 only.
+        let pcm = main_sink.render_frames(64);
+        assert!(pcm.as_chunks::<2>().0.iter().all(|f| f[0] == 0.0));
+        assert!(pcm.as_chunks::<2>().0.iter().any(|f| (f[1] - 0.5).abs() < 1e-4));
+
+        // Ring must still have plenty of headroom for stop_voice.
+        engine.stop_voice(vid, 0, FadeCurve::Linear).unwrap();
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn insert_or_merge_reopened_aux_preserves_all_surviving_voices_and_fallback() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, _main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let _existing_sink = engine.attach_offline_aux("dev-reopen", 48_000, 8);
+        if let Ok(mut aux) = engine.aux_streams.lock() {
+            aux[0].retired = true;
+        }
+
+        let make_offline_aux_stream = |device_id: &str, channels: u32| {
+            let voices = VoicePool::new();
+            let (cmd_prod, _cmd_cons) = HeapRb::<AudioCommand>::new(RING_CAPACITY).split();
+            let (_status_prod, status_cons) = HeapRb::<AudioStatus>::new(RING_CAPACITY).split();
+            AuxStream {
+                device_id: device_id.to_string(),
+                device_name: device_id.to_string(),
+                channels,
+                voices,
+                cmd_prod,
+                status_cons,
+                failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                callbacks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                last_watchdog_callbacks: 0,
+                opened_at: std::time::Instant::now(),
+                retired: false,
+                is_offline: true,
+                _stream: None,
+            }
+        };
+
+        let patch_oob = Uuid::new_v4();
+        let v1 = make_tone_voice(1024, 48_000);
+        let v2_raw = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        let mut v2_mut = v2_raw;
+        v2_mut.patched = true;
+        v2_mut.patch_id = Some(patch_oob);
+        v2_mut.out_l = 0;
+        v2_mut.out_r = 9; // OOB even on 8ch existing stream.
+        let v2 = Arc::new(v2_mut);
+        v2.set_paused();
+
+        // Case 1: concurrent reopen — existing AuxStream already present in aux_streams.
+        let dup_stream = make_offline_aux_stream("dev-reopen", 8);
+        engine.insert_or_merge_reopened_aux(dup_stream, vec![Arc::clone(&v1), Arc::clone(&v2)]);
+
+        assert_eq!(engine.aux_stream_retired("dev-reopen"), Some(false));
+        assert_eq!(engine.voice_state(v1.id), Some(VoiceState::Playing));
+        assert_eq!(engine.voice_state(v2.id), Some(VoiceState::Paused));
+        assert!(crate::health::snapshot().iter().any(|a| a.key == patch_channel_alert_key(Some(patch_oob), false)));
+
+        // Case 2: fresh reopen — no existing AuxStream for dev-fresh.
+        let v3 = make_tone_voice(1024, 48_000);
+        let fresh_stream = make_offline_aux_stream("dev-fresh", 4);
+        engine.insert_or_merge_reopened_aux(fresh_stream, vec![Arc::clone(&v3)]);
+        assert!(engine.active_aux_devices().contains(&"dev-fresh".to_string()));
+        assert_eq!(engine.voice_state(v3.id), Some(VoiceState::Playing));
+
+        // Case 3: poisoned aux_streams mutex — surviving voices fall back to self.voices.
+        let engine_arc = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _g = engine_arc.aux_streams.lock().unwrap();
+            panic!("poison aux_streams for fallback test");
+        })
+        .join();
+        let v4_patch = Uuid::new_v4();
+        let mut v4_raw = Voice::new(Arc::new(vec![0.5f32; 1024 * 2]), 2, 48_000, 1.0, 0.0);
+        v4_raw.patched = true;
+        v4_raw.patch_id = Some(v4_patch);
+        v4_raw.out_l = 2; // OOB on 2ch main fallback
+        v4_raw.out_r = 3;
+        let v4 = Arc::new(v4_raw);
+        v4.set_playing();
+        let poisoned_stream = make_offline_aux_stream("dev-poison", 4);
+        engine.insert_or_merge_reopened_aux(poisoned_stream, vec![Arc::clone(&v4)]);
+        assert!(
+            engine.voices.with(|p| p.iter().any(|v| v.id == v4.id)).unwrap_or(false),
+            "surviving voice must fall back to main pool when aux_streams is poisoned"
+        );
+        assert!(crate::health::snapshot().iter().any(|a| a.key == patch_channel_alert_key(Some(v4_patch), false)));
+
+        clear_test_health_keys();
+    }
+
+    #[test]
+    fn split_pool_fallback_voice_alert_not_clobbered_by_healthy_aux_sibling() {
+        let _guard = TEST_HEALTH_MTX.lock().unwrap_or_else(|p| p.into_inner());
+        clear_test_health_keys();
+
+        let (engine, _main_sink) = AudioEngine::new_offline(48_000, 2, Some("dev-main"));
+        let aux_sink = engine.attach_offline_aux("dev-usb", 48_000, 8);
+        let patch_id = Uuid::new_v4();
+        let key = patch_channel_alert_key(Some(patch_id), false);
+
+        // Voice 1 starts healthy on 8ch aux using channels [4, 5].
+        let mut v1 = Voice::new(Arc::new(vec![0.5f32; 2048 * 2]), 2, 48_000, 1.0, 0.0);
+        v1.patched = true;
+        v1.patch_id = Some(patch_id);
+        v1.out_l = 4;
+        v1.out_r = 5;
+        engine.play_voice_routed(v1, Some("dev-usb")).unwrap();
+        assert!(!crate::health::snapshot().iter().any(|a| a.key == key));
+
+        // Aux fails -> Voice 1 falls back to 2ch main and raises patch alert.
+        aux_sink.mark_failed();
+        let _ = engine.check_aux_streams();
+        assert!(crate::health::snapshot().iter().any(|a| a.key == key));
+
+        // Re-attach 8ch aux and start healthy Voice 2 on the SAME patch_id -> must NOT clobber Voice 1's alert.
+        let _aux_reopened = engine.attach_offline_aux("dev-usb", 48_000, 8);
+        let mut v2 = Voice::new(Arc::new(vec![0.5f32; 2048 * 2]), 2, 48_000, 1.0, 0.0);
+        v2.patched = true;
+        v2.patch_id = Some(patch_id);
+        v2.out_l = 4;
+        v2.out_r = 5;
+        engine.play_voice_routed(v2, Some("dev-usb")).unwrap();
+
+        assert!(
+            crate::health::snapshot().iter().any(|a| a.key == key),
+            "healthy aux voice on same patch must not clobber fallen-back main OOB voice alert"
+        );
+
+        clear_test_health_keys();
     }
 }

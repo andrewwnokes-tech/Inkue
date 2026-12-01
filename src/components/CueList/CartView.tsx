@@ -7,11 +7,23 @@ import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useTimingStore } from "../../stores/timingStore";
 import { RunningLed } from "../common/RunningLed";
 import type { CueSummary, CueType } from "../../lib/types";
+import { DEFAULT_CUE_COLOR_OPACITY, cueRowTextColors, cueRowTintRgba, hexToRgba, resolveCueColorHex, useIsLightTheme } from "../../lib/cueColors";
 import {
-  addCue, goCue, moveCue, stopCue,
-  setAudioFile, setVideoFile, setImageFile, setMidiFile, updateCue,
+  addCue, goCue, moveCue, stopCue, updateCue,
 } from "../../lib/commands";
-import { AUDIO_EXTS, VIDEO_EXTS, IMAGE_EXTS, MIDI_EXTS, extensionOf } from "../../lib/mediaTypes";
+import {
+  basenameNoExt,
+  cueTypeForPath,
+  isMediaPath,
+  setFileForCue,
+  type MediaCueType,
+} from "./cueCatalog";
+import {
+  getDevicePixelRatio,
+  physicalToLogical,
+  type DropNotice,
+  type RectLike,
+} from "./CueListView";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -23,58 +35,154 @@ const CUE_TYPE_ICONS: Record<string, string> = {
   osc: "📡", midi: "🎹", midi_file: "🎼", light: "💡", mic: "🎤", timecode: "🕐", text: "🔤",
 };
 
-const COLOR_SWATCHES: Record<string, string> = {
-  none:   "transparent",
-  red:    "#ef4444", orange: "#f97316", yellow: "#eab308",
-  green:  "#22c55e", cyan:   "#06b6d4", blue:   "#3b82f6",
-  purple: "#a855f7", pink:   "#ec4899", white:  "#f1f5f9", black: "#334155",
-};
-
-function hexToRgba(hex: string, alpha: number): string {
-  const m = /^#([0-9a-f]{6})$/i.exec(hex);
-  if (!m) return hex;
-  const n = parseInt(m[1], 16);
-  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
-}
-
 function formatDuration(ms: number): string {
   const s = Math.floor(ms / 1000);
   const m = Math.floor(s / 60);
   return `${m}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const isAudioPath = (p: string) => AUDIO_EXTS.has(extensionOf(p));
-const isVideoPath = (p: string) => VIDEO_EXTS.has(extensionOf(p));
-const isImagePath = (p: string) => IMAGE_EXTS.has(extensionOf(p));
-const isMidiPath  = (p: string) => MIDI_EXTS.has(extensionOf(p));
-const isMediaPath = (p: string) =>
-  isAudioPath(p) || isVideoPath(p) || isImagePath(p) || isMidiPath(p);
-
-type MediaCueType = "audio" | "video" | "image" | "midi_file";
-
-function cueTypeForPath(p: string): MediaCueType {
-  if (isVideoPath(p)) return "video";
-  if (isImagePath(p)) return "image";
-  if (isMidiPath(p)) return "midi_file";
-  return "audio";
+function fileBaseName(p: string): string {
+  return p.split(/[\\/]/).pop() ?? p;
 }
-async function setFileForCue(cueType: MediaCueType, cueId: string, path: string) {
-  if (cueType === "video") await setVideoFile(cueId, path);
-  else if (cueType === "image") await setImageFile(cueId, path);
-  else if (cueType === "midi_file") await setMidiFile(cueId, path);
-  else await setAudioFile(cueId, path);
+
+function summarizeFileList(paths: string[], maxNames = 3): string {
+  const names = paths.map(fileBaseName);
+  if (names.length <= maxNames) return names.join(", ");
+  return `${names.slice(0, maxNames).join(", ")}, and ${names.length - maxNames} more`;
 }
-function basenameNoExt(p: string) {
-  return (p.split(/[\\/]/).pop() ?? p).replace(/\.[^.]+$/, "");
+
+export interface CartDropTarget {
+  inBounds: boolean;
+  insertIndex: number;
+}
+
+export interface CartDropDeps {
+  addCue: (cueType: MediaCueType, position: number) => Promise<string>;
+  setFileForCue: (cueType: MediaCueType, cueId: string, path: string) => Promise<void>;
+  updateCue: (cueId: string, properties: Record<string, unknown>) => Promise<void>;
+}
+
+const DEFAULT_CART_DROP_DEPS: CartDropDeps = {
+  addCue,
+  setFileForCue,
+  updateCue,
+};
+
+export function resolveCartDropIndex(
+  physPos: { x: number; y: number },
+  containerRect: RectLike,
+  tileRects: RectLike[],
+  dpr = getDevicePixelRatio(),
+): CartDropTarget {
+  const { x: logicalX, y: logicalY } = physicalToLogical(physPos, dpr);
+  if (
+    logicalX < containerRect.left ||
+    logicalX > containerRect.right ||
+    logicalY < containerRect.top ||
+    logicalY > containerRect.bottom
+  ) {
+    return { inBounds: false, insertIndex: tileRects.length };
+  }
+
+  for (let i = 0; i < tileRects.length; i++) {
+    const rect = tileRects[i];
+    if (logicalY < rect.top) {
+      return { inBounds: true, insertIndex: i };
+    }
+    if (logicalY <= rect.bottom && logicalX < rect.left + (rect.right - rect.left) / 2) {
+      return { inBounds: true, insertIndex: i };
+    }
+  }
+  return { inBounds: true, insertIndex: tileRects.length };
+}
+
+export async function executeCartFileDrop({
+  paths,
+  target,
+  deps = DEFAULT_CART_DROP_DEPS,
+  onRefresh,
+  onDropNotice,
+}: {
+  paths: string[];
+  target: CartDropTarget;
+  deps?: CartDropDeps;
+  onRefresh: () => void | Promise<void>;
+  onDropNotice?: (notice: DropNotice) => void;
+}): Promise<void> {
+  if (!target.inBounds) return;
+
+  const mediaPaths = paths.filter(isMediaPath);
+  const rejectedPaths = paths.filter((p) => !isMediaPath(p));
+
+  if (rejectedPaths.length > 0) {
+    onDropNotice?.({
+      level: "warning",
+      title: mediaPaths.length === 0 ? "Unsupported file type" : "Some dropped files were skipped",
+      message: `Skipped unsupported file(s): ${summarizeFileList(rejectedPaths)}`,
+    });
+  }
+  if (mediaPaths.length === 0) return;
+
+  const failures: { file: string; error: string }[] = [];
+  let didMutate = false;
+  let at = target.insertIndex;
+
+  for (const p of mediaPaths) {
+    const ct = cueTypeForPath(p);
+    try {
+      const newId = await deps.addCue(ct, at);
+      didMutate = true;
+      await deps.setFileForCue(ct, newId, p);
+      await deps.updateCue(newId, { name: basenameNoExt(p) });
+      at++;
+    } catch (err) {
+      failures.push({ file: fileBaseName(p), error: String(err) });
+    }
+  }
+
+  if (didMutate) {
+    await onRefresh();
+  }
+  if (failures.length > 0) {
+    const details = failures
+      .slice(0, 3)
+      .map((f) => `${f.file}: ${f.error}`)
+      .join(" | ");
+    const suffix = failures.length > 3 ? ` (+${failures.length - 3} more)` : "";
+    onDropNotice?.({
+      level: "error",
+      title:
+        failures.length === 1
+          ? "Failed to import dropped file"
+          : `Failed to import ${failures.length} dropped files`,
+      message: `${details}${suffix}`,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
 // DragGhost — floating card following cursor with inertia-based tilt
 // ---------------------------------------------------------------------------
 
-function DragGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: number; rotation: number }) {
-  const colorAccent = COLOR_SWATCHES[cue.color] ?? "transparent";
-  const hasColor    = colorAccent !== "transparent";
+function DragGhost({
+  cue,
+  x,
+  y,
+  rotation,
+  isLightTheme,
+  cueColorOpacity = DEFAULT_CUE_COLOR_OPACITY,
+}: {
+  cue: CueSummary;
+  x: number;
+  y: number;
+  rotation: number;
+  isLightTheme: boolean;
+  cueColorOpacity?: number;
+}) {
+  const colorAccent = resolveCueColorHex(cue.color);
+  const hasColor    = colorAccent !== null;
+  const tint        = cueRowTintRgba(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity });
+  const textColors  = tint ? cueRowTextColors(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity }) : null;
 
   return (
     <div
@@ -86,27 +194,29 @@ function DragGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: num
         transform: `translate(-50%, -50%) rotate(${rotation.toFixed(2)}deg) scale(1.08)`,
         pointerEvents: "none",
         zIndex: 99999,
-        background: "var(--wc-bg-surface)",
+        backgroundColor: "var(--wc-bg-surface)",
+        backgroundImage: tint ? `linear-gradient(${tint}, ${tint})` : undefined,
         border: "1px solid var(--wc-border-strong)",
         borderRadius: 8,
         minHeight: 90,
         display: "flex",
         flexDirection: "column",
-        boxShadow: "0 28px 56px rgba(0,0,0,0.65), 0 8px 20px rgba(0,0,0,0.45)",
+        boxShadow: "var(--wc-shadow-modal)",
         overflow: "hidden",
       }}
     >
       {hasColor && (
         <div style={{
           position: "absolute", left: 0, top: 0, bottom: 0, width: 4,
-          background: colorAccent, borderRadius: "8px 0 0 8px",
+          background: colorAccent, borderRadius: "8px 0 0 8px", zIndex: 0,
         }} />
       )}
       <div style={{
+        position: "relative", zIndex: 1,
         display: "flex", justifyContent: "space-between", alignItems: "center",
         padding: hasColor ? "8px 10px 0 14px" : "8px 10px 0 10px", flexShrink: 0,
       }}>
-        <span style={{ fontSize: 10, color: "var(--wc-text-faint)", fontFamily: "monospace", lineHeight: 1 }}>
+        <span style={{ fontSize: 10, color: textColors?.secondary ?? "var(--wc-text-faint)", fontFamily: "monospace", lineHeight: 1 }}>
           {cue.number ?? "–"}
         </span>
         <span style={{ fontSize: 11, lineHeight: 1, opacity: 0.7 }}>
@@ -114,11 +224,12 @@ function DragGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: num
         </span>
       </div>
       <div style={{
+        position: "relative", zIndex: 1,
         flex: 1, display: "flex", alignItems: "center",
         padding: hasColor ? "6px 10px 8px 14px" : "6px 10px 8px 10px",
       }}>
         <span style={{
-          fontSize: 13, fontWeight: 600, color: "var(--wc-text)", lineHeight: 1.3,
+          fontSize: 13, fontWeight: 600, color: textColors?.primary ?? "var(--wc-text)", lineHeight: 1.3,
           display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical",
           overflow: "hidden", wordBreak: "break-word", width: "100%",
         }}>
@@ -151,11 +262,13 @@ function DropSlot() {
 
 interface TileProps {
   cue: CueSummary;
+  isLightTheme: boolean;
+  cueColorOpacity?: number;
   onMouseDown: (e: React.MouseEvent) => void;
   onFire: () => void;
 }
 
-function CartTile({ cue, onMouseDown, onFire }: TileProps) {
+function CartTile({ cue, isLightTheme, cueColorOpacity = DEFAULT_CUE_COLOR_OPACITY, onMouseDown, onFire }: TileProps) {
   const timing = useTimingStore((s) => s.timings[cue.id]);
   const [hovered, setHovered] = useState(false);
   const [stopHovered, setStopHovered] = useState(false);
@@ -164,10 +277,12 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
   const isPaused    = cue.state === "paused";
   const isCompleted = cue.state === "completed";
 
-  const colorAccent = COLOR_SWATCHES[cue.color] ?? "transparent";
-  const hasColor    = colorAccent !== "transparent";
+  const colorAccent = resolveCueColorHex(cue.color);
+  const hasColor    = colorAccent !== null;
+  const tileTint    = !isRunning && !isPaused ? cueRowTintRgba(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity }) : null;
+  const textColors  = tileTint ? cueRowTextColors(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity }) : null;
 
-  const statusBorderColor = isRunning ? "#22c55e" : isPaused ? "#f59e0b" : "var(--wc-border)";
+  const statusBorderColor = isRunning ? "var(--wc-status-running)" : isPaused ? "var(--wc-status-paused)" : "var(--wc-border)";
   const statusTint =
     isRunning ? hexToRgba("#22c55e", 0.07) :
     isPaused  ? hexToRgba("#f59e0b", 0.07) : "var(--wc-bg-surface)";
@@ -199,7 +314,8 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
       title={cue.name || "(untitled)"}
       style={{
         position: "relative",
-        background: statusTint,
+        backgroundColor: statusTint,
+        backgroundImage: tileTint ? `linear-gradient(${tileTint}, ${tileTint})` : undefined,
         border: `1px solid ${hovered && !isRunning && !isPaused ? "var(--wc-border-strong)" : statusBorderColor}`,
         borderRadius: 8,
         cursor: "pointer",
@@ -223,10 +339,11 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
 
       {/* Header: number + type icon */}
       <div style={{
+        position: "relative", zIndex: 1,
         display: "flex", justifyContent: "space-between", alignItems: "center",
         padding: hasColor ? "8px 10px 0 14px" : "8px 10px 0 10px", flexShrink: 0,
       }}>
-        <span style={{ fontSize: 10, color: "var(--wc-text-faint)", fontFamily: "monospace", lineHeight: 1 }}>
+        <span style={{ fontSize: 10, color: textColors?.secondary ?? "var(--wc-text-faint)", fontFamily: "monospace", lineHeight: 1 }}>
           {cue.number ?? "–"}
         </span>
         <span style={{ fontSize: 11, lineHeight: 1, opacity: 0.7 }}>
@@ -236,12 +353,15 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
 
       {/* Name */}
       <div style={{
+        position: "relative", zIndex: 1,
         flex: 1, display: "flex", alignItems: "center",
         padding: hasColor ? "4px 10px 6px 14px" : "4px 10px 6px 10px", minHeight: 0,
       }}>
         <span style={{
           fontSize: 13, fontWeight: 600,
-          color: isCompleted ? "var(--wc-text-muted)" : "var(--wc-text)",
+          color: isCompleted
+            ? (textColors?.secondary ?? "var(--wc-text-muted)")
+            : (textColors?.primary ?? "var(--wc-text)"),
           lineHeight: 1.3,
           display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical",
           overflow: "hidden", wordBreak: "break-word", width: "100%",
@@ -252,6 +372,7 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
 
       {/* Footer: status + stop */}
       <div style={{
+        position: "relative", zIndex: 1,
         display: "flex", alignItems: "center", justifyContent: "space-between",
         padding: "0 10px 6px", paddingLeft: hasColor ? 14 : 10,
         flexShrink: 0, minHeight: 20,
@@ -262,10 +383,10 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
             {isPaused && (
               <span style={{
                 display: "inline-block", width: 7, height: 7, borderRadius: "50%",
-                background: "#f59e0b", flexShrink: 0,
+                background: "var(--wc-status-paused)", flexShrink: 0,
               }} />
             )}
-            <span style={{ fontSize: 10, color: isRunning ? "#22c55e" : "#f59e0b", fontFamily: "monospace" }}>
+            <span style={{ fontSize: 10, color: isRunning ? "var(--wc-status-running)" : "var(--wc-status-paused)", fontFamily: "monospace" }}>
               {remainingMs != null && remainingMs >= 0
                 ? formatDuration(remainingMs)
                 : isRunning ? "running" : "paused"}
@@ -285,7 +406,7 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
             style={{
               background: stopHovered ? "#ef4444" : "rgba(239,68,68,0.2)",
               border: "1px solid #ef4444", borderRadius: 4,
-              color: "#f1f5f9", fontSize: 9, fontWeight: 700,
+              color: stopHovered ? "#ffffff" : "var(--wc-status-danger)", fontSize: 9, fontWeight: 700,
               padding: "1px 5px", cursor: "pointer", letterSpacing: "0.05em",
               transition: "background 0.1s",
             }}
@@ -298,8 +419,8 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
       {/* Progress bar */}
       {progressPct != null && (
         <div style={{
-          position: "absolute", bottom: 0, left: 0, height: 3,
-          width: `${progressPct}%`, background: "#22c55e",
+          position: "absolute", bottom: 0, left: 0, height: 3, zIndex: 1,
+          width: `${progressPct}%`, background: "var(--wc-status-running)",
           borderRadius: "0 0 0 8px", transition: "width 0.15s linear",
         }} />
       )}
@@ -307,8 +428,8 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
       {/* Hover overlay */}
       {hovered && !isRunning && !isPaused && (
         <div style={{
-          position: "absolute", inset: 0,
-          background: "rgba(255,255,255,0.04)", borderRadius: 8, pointerEvents: "none",
+          position: "absolute", inset: 0, zIndex: 2,
+          background: "var(--wc-hover-overlay)", borderRadius: 8, pointerEvents: "none",
         }} />
       )}
     </div>
@@ -319,11 +440,20 @@ function CartTile({ cue, onMouseDown, onFire }: TileProps) {
 // CartView
 // ---------------------------------------------------------------------------
 
-export function CartView({ onRefresh }: { onRefresh: () => void }) {
-  const { cues } = useWorkspaceStore();
+export function CartView({
+  onRefresh,
+  onDropNotice,
+}: {
+  onRefresh: () => void | Promise<void>;
+  onDropNotice?: (notice: DropNotice) => void;
+}) {
+  const { cues, displayPrefs } = useWorkspaceStore();
+  const isLightTheme = useIsLightTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   const onRefreshRef = useRef(onRefresh);
   useEffect(() => { onRefreshRef.current = onRefresh; }, [onRefresh]);
+  const onDropNoticeRef = useRef(onDropNotice);
+  useEffect(() => { onDropNoticeRef.current = onDropNotice; }, [onDropNotice]);
   const cuesRef = useRef(cues);
   useEffect(() => { cuesRef.current = cues; }, [cues]);
 
@@ -529,14 +659,33 @@ export function CartView({ onRefresh }: { onRefresh: () => void }) {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
 
+    function resolvePhysicalCartTarget(physX: number, physY: number): CartDropTarget {
+      const container = containerRef.current;
+      if (!container) {
+        return { inBounds: true, insertIndex: cuesRef.current.length };
+      }
+      const containerRect = container.getBoundingClientRect();
+      const tiles = Array.from(container.querySelectorAll("[data-cue-id]")) as HTMLElement[];
+      const tileRects = tiles.map((t) => t.getBoundingClientRect());
+      return resolveCartDropIndex({ x: physX, y: physY }, containerRect, tileRects);
+    }
+
     (async () => {
       const fn_ = await getCurrentWindow().onDragDropEvent(async (event) => {
         const { type } = event.payload;
         if (type === "enter" || type === "over") {
-          setIsDraggingFile(true);
           const pos = event.payload.position;
           if (pos) {
-            setInsertIndex(calcInsertIndex(pos.x, pos.y));
+            const target = resolvePhysicalCartTarget(pos.x, pos.y);
+            if (!target.inBounds) {
+              setIsDraggingFile(false);
+              setInsertIndex(null);
+            } else {
+              setIsDraggingFile(true);
+              setInsertIndex(target.insertIndex);
+            }
+          } else {
+            setIsDraggingFile(true);
           }
         } else if (type === "leave") {
           setIsDraggingFile(false);
@@ -546,19 +695,16 @@ export function CartView({ onRefresh }: { onRefresh: () => void }) {
           setInsertIndex(null);
           const paths: string[] = (event.payload as { paths?: string[] }).paths ?? [];
           const pos = event.payload.position;
-          const mediaPaths = paths.filter(isMediaPath);
-          if (mediaPaths.length === 0) return;
-          let at = pos ? calcInsertIndex(pos.x, pos.y) : cuesRef.current.length;
-          for (const p of mediaPaths) {
-            const ct = cueTypeForPath(p);
-            const newId = await addCue(ct, at).catch(() => null);
-            if (newId) {
-              await setFileForCue(ct, newId, p).catch(console.error);
-              await updateCue(newId, { name: basenameNoExt(p) }).catch(console.error);
-              at++;
-            }
-          }
-          await onRefreshRef.current();
+          const target: CartDropTarget = pos
+            ? resolvePhysicalCartTarget(pos.x, pos.y)
+            : { inBounds: true, insertIndex: cuesRef.current.length };
+
+          await executeCartFileDrop({
+            paths,
+            target,
+            onRefresh: () => onRefreshRef.current(),
+            onDropNotice: (notice) => onDropNoticeRef.current?.(notice),
+          });
         }
       });
       if (cancelled) fn_(); else unlisten = fn_;
@@ -619,6 +765,8 @@ export function CartView({ onRefresh }: { onRefresh: () => void }) {
           <CartTile
             key={item.id}
             cue={item}
+            isLightTheme={isLightTheme}
+            cueColorOpacity={displayPrefs.cue_color_opacity}
             onMouseDown={(e) => {
               const originalIndex = cues.findIndex(c => c.id === item.id);
               startTileDrag(e, item.id, originalIndex);
@@ -635,7 +783,16 @@ export function CartView({ onRefresh }: { onRefresh: () => void }) {
       {draggingCueId !== null && ghostState !== null && (() => {
         const cue = cues.find(c => c.id === draggingCueId);
         return cue
-          ? <DragGhost cue={cue} x={ghostState.x} y={ghostState.y} rotation={ghostState.rotation} />
+          ? (
+            <DragGhost
+              cue={cue}
+              x={ghostState.x}
+              y={ghostState.y}
+              rotation={ghostState.rotation}
+              isLightTheme={isLightTheme}
+              cueColorOpacity={displayPrefs.cue_color_opacity}
+            />
+          )
           : null;
       })()}
     </div>

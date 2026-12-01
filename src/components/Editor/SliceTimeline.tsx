@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SliceList } from "../../lib/types";
 import { PLAY_COUNT_INFINITE } from "../../lib/types";
 import type { TrimPainter, TrimView } from "../Inspector/TrimStrip";
-import { TRIM_END_COLOR, TRIM_START_COLOR, useCanvasWidth } from "../Inspector/TrimStrip";
+import { drawPlayhead, TRIM_END_COLOR, TRIM_START_COLOR, useCanvasWidth } from "../Inspector/TrimStrip";
 
 const SLICE_COLOR = "#facc15";
 
@@ -59,7 +59,8 @@ function drawSliceMarker(ctx: CanvasRenderingContext2D, x: number, height: numbe
 type DragTarget =
   | { kind: "start" }
   | { kind: "end" }
-  | { kind: "slice"; index: number };
+  | { kind: "slice"; index: number }
+  | { kind: "playhead" };
 
 export function SliceTimeline({
   durationMs,
@@ -75,6 +76,9 @@ export function SliceTimeline({
   dragPreview,
   onZoomDetail,
   onViewChange,
+  playheadMs,
+  isPlaying,
+  onSeekPlayhead,
 }: {
   durationMs: number;
   startMs: number | null;
@@ -93,6 +97,12 @@ export function SliceTimeline({
   /** Reports every visible-window change (`null` = whole clip) so the owner
    *  can stream in window-matched preview data. */
   onViewChange?: (view: TrimView | null) => void;
+  /** Current playhead position in file ms (0..durationMs). */
+  playheadMs?: number | null;
+  /** Whether the cue or audition is actively playing. */
+  isPlaying?: boolean;
+  /** Called when clicking/dragging on the timeline body to move the playhead. */
+  onSeekPlayhead?: (ms: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const canvasWidth = useCanvasWidth(canvasRef);
@@ -100,6 +110,7 @@ export function SliceTimeline({
   const [localStartMs, setLocalStartMs] = useState<number | null>(null);
   const [localEndMs, setLocalEndMs] = useState<number | null>(null);
   const [localMarkers, setLocalMarkers] = useState<number[] | null>(null);
+  const [localPlayheadMs, setLocalPlayheadMs] = useState<number | null>(null);
   const [cursor, setCursor] = useState<{ x: number; width: number } | null>(null);
   const [editingBadge, setEditingBadge] = useState<number | null>(null);
   /** Visible time window; null = the whole clip. */
@@ -113,9 +124,18 @@ export function SliceTimeline({
     setLocalStartMs(null);
     setLocalEndMs(null);
     setLocalMarkers(null);
+    setLocalPlayheadMs(null);
     setEditingBadge(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paintKey, slicesKey]);
+
+  useEffect(() => {
+    setLocalStartMs(null);
+  }, [startMs]);
+
+  useEffect(() => {
+    setLocalEndMs(null);
+  }, [endMs]);
 
   // A different clip resets the zoom (but data-detail swaps must not).
   useEffect(() => {
@@ -126,6 +146,7 @@ export function SliceTimeline({
 
   const effStartMs = localStartMs ?? startMs ?? 0;
   const effEndMs = localEndMs ?? endMs ?? durationMs;
+  const effPlayheadMs = localPlayheadMs ?? playheadMs ?? null;
   const markers = localMarkers ?? slices.markers;
 
   const view = viewWindow ?? { s: 0, e: durationMs };
@@ -201,8 +222,14 @@ export function SliceTimeline({
     }
     drawTrimMarker(ctx, toX(effStartMs), height, TRIM_START_COLOR);
     drawTrimMarker(ctx, toX(effEndMs), height, TRIM_END_COLOR);
+    if (effPlayheadMs != null && durationMs > 0) {
+      const clampedPh = Math.max(0, Math.min(effPlayheadMs, durationMs));
+      if (clampedPh >= view.s && clampedPh <= view.e) {
+        drawPlayhead(ctx, toX(clampedPh), height, isPlaying);
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paint, paintKey, effStartMs, effEndMs, markers, durationMs, height, view.s, view.e, canvasWidth]);
+  }, [paint, paintKey, effStartMs, effEndMs, effPlayheadMs, isPlaying, markers, durationMs, height, view.s, view.e, canvasWidth]);
 
   // ── Coordinate helpers ────────────────────────────────────────────────────
   const xToMs = (clientX: number): number => {
@@ -231,8 +258,8 @@ export function SliceTimeline({
 
     const dStart = Math.abs(x - toX(effStartMs));
     const dEnd = Math.abs(x - toX(effEndMs));
-    if (dStart <= dEnd && dStart < 14) return { kind: "start" };
-    if (dEnd < 14) return { kind: "end" };
+    if (dStart <= dEnd && dStart < 12) return { kind: "start" };
+    if (dEnd < 12) return { kind: "end" };
     return null;
   };
 
@@ -240,9 +267,19 @@ export function SliceTimeline({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     const target = hitTest(e.clientX);
-    if (!target) return;
-    setDragging(target);
     const rect = canvasRef.current!.getBoundingClientRect();
+    if (!target) {
+      if (onSeekPlayhead && durationMs > 0) {
+        const rawMs = xToMs(e.clientX);
+        const clampedMs = Math.max(effStartMs, Math.min(rawMs, effEndMs));
+        setDragging({ kind: "playhead" });
+        setLocalPlayheadMs(clampedMs);
+        setCursor({ x: e.clientX - rect.left, width: rect.width });
+        onSeekPlayhead(clampedMs);
+      }
+      return;
+    }
+    setDragging(target);
     setCursor({ x: e.clientX - rect.left, width: rect.width });
     if (target.kind === "slice" && localMarkers === null) {
       setLocalMarkers([...slices.markers]);
@@ -261,6 +298,12 @@ export function SliceTimeline({
       setLocalStartMs(Math.max(0, Math.min(ms, effEndMs - 50)));
     } else if (dragging.kind === "end") {
       setLocalEndMs(Math.min(durationMs, Math.max(ms, effStartMs + 50)));
+    } else if (dragging.kind === "playhead") {
+      if (onSeekPlayhead) {
+        const clampedMs = Math.max(effStartMs, Math.min(ms, effEndMs));
+        setLocalPlayheadMs(clampedMs);
+        onSeekPlayhead(clampedMs);
+      }
     } else {
       setLocalMarkers((prev) => {
         const next = [...(prev ?? slices.markers)];
@@ -277,12 +320,32 @@ export function SliceTimeline({
     if (!dragging) return;
     if (dragging.kind === "start" && localStartMs !== null) {
       const ms = Math.round(localStartMs);
-      onCommitStart(ms <= 0 ? null : ms);
+      const next = ms <= 0 ? null : ms;
+      if (next === startMs) {
+        setLocalStartMs(null);
+      } else {
+        onCommitStart(next);
+      }
     } else if (dragging.kind === "end" && localEndMs !== null) {
       const ms = Math.round(localEndMs);
-      onCommitEnd(ms >= durationMs ? null : ms);
+      const next = ms >= durationMs ? null : ms;
+      if (next === endMs) {
+        setLocalEndMs(null);
+      } else {
+        onCommitEnd(next);
+      }
     } else if (dragging.kind === "slice" && localMarkers !== null) {
-      commitMarkers(localMarkers);
+      const sorted = [...localMarkers].sort((a, b) => a - b);
+      const unchanged =
+        sorted.length === slices.markers.length &&
+        sorted.every((v, i) => v === slices.markers[i]);
+      if (unchanged) {
+        setLocalMarkers(null);
+      } else {
+        commitMarkers(localMarkers);
+      }
+    } else if (dragging.kind === "playhead") {
+      setLocalPlayheadMs(null);
     }
     setDragging(null);
   };
@@ -349,6 +412,7 @@ export function SliceTimeline({
     dragging?.kind === "start" ? effStartMs
     : dragging?.kind === "end" ? effEndMs
     : dragging?.kind === "slice" ? (markers[dragging.index] ?? 0)
+    : dragging?.kind === "playhead" ? (effPlayheadMs ?? effStartMs)
     : 0;
 
   const fmtViewS = (ms: number) => (ms / 1000).toFixed(zoomFactor > 20 ? 3 : 1);

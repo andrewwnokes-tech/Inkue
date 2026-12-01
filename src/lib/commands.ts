@@ -29,6 +29,7 @@ import type {
   ImportReport,
   InputPatch,
   LogLine,
+  McpServerConfig,
   MidiTrigger,
   MidiTriggerConfig,
   OscPatch,
@@ -216,6 +217,12 @@ export const previewCue = (cueId: CueId, startMs?: number, endMs?: number) =>
 export const stopPreview = (voiceId: string) =>
   invoke<void>("stop_preview", { voiceId });
 
+export const getVoicePosition = (voiceId: string) =>
+  invoke<number | null>("get_voice_position", { voiceId });
+
+export const seekPreview = (voiceId: string, positionMs: number) =>
+  invoke<void>("seek_preview", { voiceId, positionMs: Math.round(positionMs) });
+
 // ---------------------------------------------------------------------------
 // Playhead
 // ---------------------------------------------------------------------------
@@ -348,6 +355,30 @@ export const setOutputPatch = (
   deviceId: string,
   channels: number[]
 ) => invoke<string>("set_output_patch", { patchId, name, deviceId, channels });
+export const assignCueOutputRoute = (
+  cueId: CueId,
+  deviceId: string,
+  channels: number[],
+  deviceLabel?: string
+) =>
+  invoke<string>("assign_cue_output_route", {
+    cueId,
+    deviceId,
+    deviceLabel: deviceLabel ?? null,
+    channels,
+  });
+export const assignCuesOutputRoute = (
+  cueIds: CueId[],
+  deviceId: string,
+  channels: number[],
+  deviceLabel?: string
+) =>
+  invoke<string>("assign_cues_output_route", {
+    cueIds,
+    deviceId,
+    deviceLabel: deviceLabel ?? null,
+    channels,
+  });
 export const removeOutputPatch = (patchId: string) =>
   invoke<void>("remove_output_patch", { patchId });
 export const setOutputPatchGain = (patchId: string, gainDb: number) =>
@@ -503,3 +534,11 @@ export const updateFixtureGroup = (group: FixtureGroup) =>
   invoke<void>("update_fixture_group", { group });
 export const removeFixtureGroup = (groupId: string) =>
   invoke<void>("remove_fixture_group", { groupId });
+
+// ---------------------------------------------------------------------------
+// Local HTTP API & MCP Server (AI Assistant / Showtime Lock)
+// ---------------------------------------------------------------------------
+
+export const getMcpConfig = () => invoke<McpServerConfig>("get_mcp_config");
+export const setMcpConfig = (config: McpServerConfig) =>
+  invoke<McpServerConfig>("set_mcp_config", { config });

@@ -4,6 +4,7 @@ import { useEffect, useRef, useMemo } from "react";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useTimingStore } from "../../stores/timingStore";
 import type { CueSummary } from "../../lib/types";
+import { cueRowTintRgba, resolveCueColorHex, useIsLightTheme } from "../../lib/cueColors";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -63,40 +64,43 @@ interface CardProps {
   cue: CueSummary;
   isArmed: boolean;
   isCompleted: boolean;
+  isLightTheme: boolean;
 }
 
-function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
+function ShowCard({ cue, isArmed, isCompleted, isLightTheme }: CardProps) {
   const timing    = useTimingStore((s) => s.timings[cue.id]);
   const isRunning = cue.state === "running";
   const isPaused  = cue.state === "paused";
+  const colorAccent = resolveCueColorHex(cue.color);
 
   let statusLabel: string;
   let statusColor: string;
   let borderColor: string;
   let bgTint: string;
   let opacity = 1;
+  let isReady = false;
 
   if (isRunning) {
     const elapsed = timing?.action_elapsed_ms ?? 0;
     statusLabel = `Running ${msToMmss(elapsed)}`;
-    statusColor = "#4ade80";
-    borderColor = "#22c55e";
+    statusColor = "var(--wc-status-running)";
+    borderColor = "var(--wc-status-running)";
     bgTint      = "rgba(34, 197, 94, 0.07)";
   } else if (isPaused) {
     const elapsed = timing?.action_elapsed_ms ?? 0;
     statusLabel = `Paused ${msToMmss(elapsed)}`;
-    statusColor = "#fbbf24";
-    borderColor = "#f59e0b";
+    statusColor = "var(--wc-status-paused)";
+    borderColor = "var(--wc-status-paused)";
     bgTint      = "rgba(245, 158, 11, 0.06)";
   } else if (cue.is_loading) {
     statusLabel = "Loading…";
-    statusColor = "#f59e0b";
+    statusColor = "var(--wc-status-warning)";
     borderColor = "var(--wc-border)";
     bgTint      = "transparent";
   } else if (isArmed) {
     statusLabel = "Armed";
-    statusColor = "#22d3ee";
-    borderColor = "#06b6d4";
+    statusColor = "var(--wc-status-armed)";
+    borderColor = "var(--wc-status-armed)";
     bgTint      = "rgba(6, 182, 212, 0.06)";
   } else if (isCompleted) {
     statusLabel = "Completed";
@@ -109,7 +113,12 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
     statusColor = "var(--wc-text-muted)";
     borderColor = "var(--wc-border)";
     bgTint      = "transparent";
+    isReady     = true;
   }
+
+  const readyTint = isReady
+    ? cueRowTintRgba(cue.color, { isLight: isLightTheme })
+    : null;
 
   const progressPct =
     isRunning && timing && cue.duration_ms && cue.duration_ms > 0
@@ -126,7 +135,8 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
         border: `1px solid ${borderColor}`,
         borderRadius: 8,
         padding: "10px 16px",
-        background: bgTint !== "transparent" ? bgTint : "var(--wc-bg-surface)",
+        backgroundColor: bgTint !== "transparent" ? bgTint : "var(--wc-bg-surface)",
+        backgroundImage: readyTint ? `linear-gradient(${readyTint}, ${readyTint})` : undefined,
         display: "flex",
         alignItems: "center",
         gap: 12,
@@ -135,6 +145,22 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
         flexShrink: 0,
       }}
     >
+      {/* 4px left cue color accent bar */}
+      {colorAccent && (
+        <div
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 4,
+            background: colorAccent,
+            pointerEvents: "none",
+            zIndex: 0,
+          }}
+        />
+      )}
+
       {/* Progress bar */}
       {progressPct !== null && (
         <div
@@ -145,9 +171,10 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
             width: "100%",
             transform: `scaleX(${progressPct / 100})`,
             transformOrigin: "left",
-            background: "#22c55e",
+            background: "var(--wc-status-running)",
             borderRadius: "0 1px 0 8px",
             willChange: "transform",
+            zIndex: 0,
           }}
         />
       )}
@@ -155,6 +182,8 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
       {/* Cue number */}
       <span
         style={{
+          position: "relative",
+          zIndex: 1,
           width: 48,
           flexShrink: 0,
           textAlign: "right",
@@ -169,6 +198,8 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
       {/* Name */}
       <span
         style={{
+          position: "relative",
+          zIndex: 1,
           flex: 1,
           fontSize: 15,
           fontWeight: 600,
@@ -184,6 +215,8 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
       {/* Status */}
       <span
         style={{
+          position: "relative",
+          zIndex: 1,
           flexShrink: 0,
           fontSize: 12,
           color: statusColor,
@@ -203,6 +236,7 @@ function ShowCard({ cue, isArmed, isCompleted }: CardProps) {
 
 export function ShowModeView() {
   const { cues, playheadCueId } = useWorkspaceStore();
+  const isLightTheme = useIsLightTheme();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const flatCues  = useMemo(() => flattenAll(cues), [cues]);
@@ -249,6 +283,7 @@ export function ShowModeView() {
             cue={cue}
             isArmed={isArmed}
             isCompleted={isCompleted}
+            isLightTheme={isLightTheme}
           />
         );
       })}

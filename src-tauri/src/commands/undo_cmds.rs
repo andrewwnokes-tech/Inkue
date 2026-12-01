@@ -24,7 +24,7 @@ use crate::{
     },
     show::{
         cue_list::CueList,
-        undo_stack::{CueSnapshot, Snapshot},
+        undo_stack::{CueSnapshot, Snapshot, UndoHistory},
     },
     state::{AppState, ClipboardCue},
 };
@@ -68,6 +68,21 @@ fn restore_snapshot(
     cue_list.playhead_cue_id = snapshot
         .playhead_id
         .filter(|id| cue_list.cues.iter().any(|c| c.id() == *id));
+    Ok(())
+}
+
+/// Capture the current cue list state from an already-locked workspace and
+/// push it onto `undo_stack`.
+pub(crate) fn push_snapshot_for_workspace(
+    ws: &crate::show::workspace::Workspace,
+    undo_stack: &std::sync::Mutex<UndoHistory>,
+) -> Result<(), String> {
+    let cl = ws.active_cue_list().ok_or("No active cue list")?;
+    let snapshot = take_snapshot(cl);
+    undo_stack
+        .lock()
+        .map_err(|e| e.to_string())?
+        .push_action(cl.id, snapshot);
     Ok(())
 }
 

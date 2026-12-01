@@ -12,12 +12,14 @@ export interface CueTimeline {
 }
 
 /** The cue's bar, or null when it has no known length. */
-export function cueTimeline(cue: Pick<CueSummary, "duration_ms" | "file_duration_ms">): CueTimeline | null {
-  const fileMs = cue.file_duration_ms;
+export function cueTimeline(
+  cue: Pick<CueSummary, "duration_ms" | "file_duration_ms"> & { clip_duration_ms?: number | null },
+): CueTimeline | null {
+  const passMs = cue.clip_duration_ms ?? cue.file_duration_ms;
   const totalMs = cue.duration_ms;
-  // Infinite loop (no total) or a total longer than one pass of the file.
-  const looping = fileMs != null && (totalMs == null || fileMs < totalMs);
-  const lengthMs = looping ? fileMs : totalMs;
+  // Infinite loop (no total) or a total longer than one pass of the trimmed clip / file.
+  const looping = passMs != null && (totalMs == null || passMs < totalMs);
+  const lengthMs = looping ? passMs : totalMs;
   if (lengthMs == null || lengthMs <= 0) return null;
   return { lengthMs, looping };
 }

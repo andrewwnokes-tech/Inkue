@@ -11,7 +11,7 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 
 import type { BatchEdit, CueJson, TargetingPreset } from "./batchEdit";
-import { planBatch } from "./batchEdit";
+import { expandOutputPatchTargets, planBatch } from "./batchEdit";
 import {
   addTargetingCue,
   clearCueNumbers,
@@ -165,6 +165,28 @@ export async function applyBatchEdit(ids: string[], edit: BatchEdit, onRefresh: 
   const edits = planBatch(edit, cues);
   if (edits.length === 0) return;
   await updateCues(edits).catch(console.error);
+  onRefresh();
+}
+
+/**
+ * Assign an audio Output Patch (`null` = Workspace Default) to every routable
+ * cue in `selectedIds` — including routable descendants of any selected Group —
+ * in a single undo step without fetching full cue JSON per cue.
+ */
+export async function setSelectionOutputPatch(
+  selectedIds: string[],
+  patchId: string | null,
+  onRefresh: Refresh,
+): Promise<void> {
+  const { cues } = useWorkspaceStore.getState();
+  const targets = expandOutputPatchTargets(selectedIds, cues);
+  if (targets.length === 0) return;
+  await updateCues(
+    targets.map((cue) => ({
+      cue_id: cue.id,
+      properties: { output_patch_id: patchId },
+    })),
+  ).catch(console.error);
   onRefresh();
 }
 

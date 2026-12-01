@@ -19,7 +19,8 @@ use uuid::Uuid;
 use super::audio_engine::AudioEngine;
 use super::dmx_engine::{ChannelWidth, DmxEngine};
 use super::output_engine::{
-    ContentRequest, CrossfadePhase, CrossfadeRequest, OutputEngine, OutputId,
+    ContentRequest, CrossfadePhase, CrossfadeRequest, LayerStyle, OutputEngine, OutputId,
+    OutputsConfig, VideoGeometry,
 };
 use super::ring_command::{FadeCurve, VoiceId};
 use super::voice::Voice;
@@ -190,6 +191,16 @@ pub trait OutputEngineApi: Send + Sync {
     /// The driving Fade Cue stopped: cancel a crossfade that has not started,
     /// freeze one in progress.
     fn release_crossfade(&self, incoming: VoiceId);
+    /// Whether `voice_id` is currently live on an output window.
+    fn is_current_voice(&self, _voice_id: VoiceId) -> bool {
+        false
+    }
+    /// Push updated geometry to a live visual voice.
+    fn apply_geometry(&self, _voice_id: VoiceId, _geometry: &VideoGeometry) {}
+    /// Push updated layer opacity / blend props to a live visual voice.
+    fn set_layer_props(&self, _voice_id: VoiceId, _style: &LayerStyle) {}
+    /// Apply loaded video output configurations.
+    fn sync_outputs_config(&self, _config: &OutputsConfig) {}
 }
 
 impl OutputEngineApi for OutputEngine {
@@ -255,6 +266,18 @@ impl OutputEngineApi for OutputEngine {
     }
     fn release_crossfade(&self, incoming: VoiceId) {
         OutputEngine::release_crossfade(self, incoming)
+    }
+    fn is_current_voice(&self, voice_id: VoiceId) -> bool {
+        OutputEngine::is_current_voice(self, voice_id)
+    }
+    fn apply_geometry(&self, voice_id: VoiceId, geometry: &VideoGeometry) {
+        OutputEngine::apply_geometry(self, voice_id, geometry)
+    }
+    fn set_layer_props(&self, voice_id: VoiceId, style: &LayerStyle) {
+        OutputEngine::set_layer_props(self, voice_id, style)
+    }
+    fn sync_outputs_config(&self, config: &OutputsConfig) {
+        OutputEngine::sync_outputs_config(self, config)
     }
 }
 

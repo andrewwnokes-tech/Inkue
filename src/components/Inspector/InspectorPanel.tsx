@@ -5,10 +5,12 @@
 // Layer | Geometry | Triggers — only the tabs that apply to the selected cue
 // type are shown.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ScriptCueData, AudioCueData, CameraCueData, CueSummary, CueType, DevampCueData, FadeCueData, ImageCueData, LightCueData, MemoCueData, MicCueData, MidiCueData, MidiFileCueData, OscCueData, StopCueData, TextCueData, TimecodeCueData, VideoCueData, WaitCueData } from "../../lib/types";
 import { isCommandCueType } from "../../lib/types";
-import { getCue, updateCue, setAudioFile, setVideoFile, setImageFile, setMidiFile } from "../../lib/commands";
+import { expandOutputPatchTargets } from "../../lib/batchEdit";
+import { getCue, updateCue, updateCues, setAudioFile, setVideoFile, setImageFile, setMidiFile, type CueProperties } from "../../lib/commands";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, MIDI_EXTENSIONS } from "../../lib/mediaTypes";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BasicsTab } from "./BasicsTab";
@@ -100,26 +102,48 @@ function tabsFor(type: CueType): { id: Tab; label: string }[] {
 export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenEditor, onOpenCurveEditor, reloadToken, onCueSaved }: Props) {
   const [cueData, setCueData] = useState<CueData | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>("basics");
+  const prevCueIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!selectedCue) {
+      prevCueIdRef.current = null;
       setCueData(null);
       return;
     }
-    // Clear stale data immediately so type flags never mismatch cueData.
-    setCueData(null);
-    const available = tabsFor(selectedCue.cue_type).map((t) => t.id);
-    setActiveTab((prev) => (available.includes(prev) ? prev : "basics"));
+    const cueChanged = prevCueIdRef.current !== selectedCue.id;
+    prevCueIdRef.current = selectedCue.id;
+    if (cueChanged) {
+      // Clear stale data immediately when switching cues so type flags never mismatch cueData.
+      setCueData(null);
+      const available = tabsFor(selectedCue.cue_type).map((t) => t.id);
+      setActiveTab((prev) => (available.includes(prev) ? prev : "basics"));
+    }
+    let cancelled = false;
     getCue(selectedCue.id)
       .then((data) => {
+        if (cancelled) return;
         // Merge cue_type from the summary in case the serialised form uses
         // a different key ("type" vs "cue_type").
         setCueData({ ...data, cue_type: selectedCue.cue_type } as CueData);
       })
       .catch(console.error);
-    // reloadToken: the clip editor dock saved this cue — re-fetch it.
+    return () => {
+      cancelled = true;
+    };
+    // reloadToken: background edits or clip editor saves — re-fetch silently in place.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCue?.id, reloadToken]);
+
+  useEffect(() => {
+    const onSdkCmd = (e: Event) => {
+      const detail = (e as CustomEvent<{ command?: string; tab?: Tab }>).detail;
+      if (detail?.command === "open_inspector_tab" && detail.tab) {
+        setActiveTab(detail.tab);
+      }
+    };
+    window.addEventListener("inkue:ui-sdk-cmd", onSdkCmd);
+    return () => window.removeEventListener("inkue:ui-sdk-cmd", onSdkCmd);
+  }, []);
 
   if (!selectedCue || !cueData) {
     return (
@@ -147,15 +171,43 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const save = async (partial: Partial<any>) => {
-    // Color changes fan out to every selected cue; everything else applies to
-    // the primary (inspector) cue only.
-    if ("color" in partial && selectedCueIds.length > 1) {
-      await Promise.all(
-        selectedCueIds.map((id) => updateCue(id, { color: partial.color }).catch(console.error)),
-      );
-      // Apply any remaining non-color fields to the primary cue.
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { color: _c, ...rest } = partial;
+    // Color and Output Patch changes fan out to the whole selection in a single
+    // undo step; everything else applies to the primary (inspector) cue only.
+    const hasColor = "color" in partial;
+    const hasOutputPatch = "output_patch_id" in partial;
+    if (selectedCueIds.length > 1 && (hasColor || hasOutputPatch)) {
+      const { color, output_patch_id, ...rest } = partial;
+      const editsByCue = new Map<string, CueProperties>();
+      const addProp = (id: string, key: string, value: unknown) => {
+        const existing = editsByCue.get(id) ?? {};
+        existing[key] = value;
+        editsByCue.set(id, existing);
+      };
+
+      if (hasOutputPatch) {
+        const cues = useWorkspaceStore.getState().cues;
+        const targets = expandOutputPatchTargets(selectedCueIds, cues);
+        const targetIds = targets.length > 0 ? targets.map((c) => c.id) : [cueData.id];
+        for (const id of targetIds) {
+          addProp(id, "output_patch_id", output_patch_id);
+        }
+      }
+
+      if (hasColor) {
+        for (const id of selectedCueIds) {
+          addProp(id, "color", color);
+        }
+      }
+
+      if (editsByCue.size > 0) {
+        await updateCues(
+          Array.from(editsByCue.entries()).map(([cue_id, properties]) => ({
+            cue_id,
+            properties,
+          })),
+        ).catch(console.error);
+      }
+
       if (Object.keys(rest).length > 0) {
         await updateCue(cueData.id, rest).catch(console.error);
       }
@@ -163,6 +215,14 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
       await updateCue(cueData.id, partial).catch(console.error);
     }
     setCueData((prev) => (prev ? { ...prev, ...partial } : prev));
+    onRefresh();
+    onCueSaved?.();
+  };
+
+  // Called after assignCueOutputRoute / assignCuesOutputRoute already wrote
+  // `output_patch_id` on the backend — syncs local state without a duplicate save.
+  const handleOutputRouteAssigned = (patchId: string) => {
+    setCueData((prev) => (prev ? { ...prev, output_patch_id: patchId } : prev));
     onRefresh();
     onCueSaved?.();
   };
@@ -206,6 +266,8 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
 
   return (
     <div
+      data-testid="inspector-panel"
+      data-active-tab={activeTab}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -219,7 +281,7 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
       <div
         style={{
           display: "flex",
-          alignItems: "baseline",
+          alignItems: "center",
           gap: 8,
           padding: "8px 12px",
           borderBottom: "1px solid var(--wc-border)",
@@ -234,13 +296,37 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
             #{selectedCue.number}
           </span>
         )}
+        {selectedCueIds.length > 1 && (
+          <span
+            data-testid="inspector-multi-select-badge"
+            title={`${selectedCueIds.length} cues selected — Color and Output Patch edits apply to the selection`}
+            style={{
+              marginLeft: "auto",
+              flexShrink: 0,
+              fontSize: 11,
+              fontWeight: 600,
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: "var(--wc-bg-surface)",
+              border: "1px solid var(--wc-accent)",
+              color: "var(--wc-accent)",
+            }}
+          >
+            {selectedCueIds.length} selected
+          </span>
+        )}
       </div>
 
       {/* Tabs — flexWrap so every tab stays reachable however narrow the
           inspector gets (a fixed row cropped the trailing tabs). */}
       <div style={{ display: "flex", flexWrap: "wrap", borderBottom: "1px solid var(--wc-border)" }}>
         {tabsFor(type).map((t) => (
-          <button key={t.id} style={tabStyle(t.id)} onClick={() => setActiveTab(t.id)}>
+          <button
+            key={t.id}
+            data-testid={`inspector-tab-${t.id}`}
+            style={tabStyle(t.id)}
+            onClick={() => setActiveTab(t.id)}
+          >
             {t.label}
           </button>
         ))}
@@ -300,7 +386,12 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
           />
         )}
         {activeTab === "levels" && (isAudio || isVideo) && (
-          <LevelsTab cue={cueData as AudioCueData | VideoCueData} isAudio={isAudio} onSave={save} />
+          <LevelsTab
+            cue={cueData as AudioCueData | VideoCueData}
+            isAudio={isAudio}
+            onSave={save}
+            onRouteAssigned={handleOutputRouteAssigned}
+          />
         )}
         {activeTab === "fade" && (isAudio || isVideo || isImage || isCamera) && (
           <FadeTab cue={cueData as AudioCueData | VideoCueData | ImageCueData | CameraCueData} onSave={save} />

@@ -1,10 +1,14 @@
 // Inspector tab for Mic cues — routes a live audio input to an Output Patch.
 
-import { useEffect, useState } from "react";
-import type { MicCueData, InputPatch, OutputPatch, FadeCurve } from "../../lib/types";
-import { listInputPatches, getOutputPatches } from "../../lib/commands";
+import { useEffect, useMemo, useState } from "react";
+import type { MicCueData, InputPatch, FadeCurve } from "../../lib/types";
+import { expandOutputPatchTargets, summarizeSelectionPatch } from "../../lib/batchEdit";
+import { listInputPatches } from "../../lib/commands";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { Select } from "../common/Select";
 import { DragNumber } from "../common/DragNumber";
+
+const MIXED_PATCH_VALUE = "__mixed__";
 
 interface Props {
   cue: MicCueData;
@@ -33,12 +37,28 @@ const CURVE_LABELS: Record<FadeCurve, string> = {
 
 export function MicTab({ cue, onSave }: Props) {
   const [inputPatches, setInputPatches] = useState<InputPatch[]>([]);
-  const [outputPatches, setOutputPatches] = useState<OutputPatch[]>([]);
+  const outputPatches = useWorkspaceStore((s) => s.outputPatches);
+  const defaultOutputPatchId = useWorkspaceStore((s) => s.defaultOutputPatchId);
+  const refreshOutputPatches = useWorkspaceStore((s) => s.refreshOutputPatches);
+  const cues = useWorkspaceStore((s) => s.cues);
+  const selectedCueIds = useWorkspaceStore((s) => s.selectedCueIds);
+
+  const patchTargets = useMemo(
+    () => (selectedCueIds.length > 1 ? expandOutputPatchTargets(selectedCueIds, cues) : []),
+    [selectedCueIds, cues],
+  );
+  const patchSummary = useMemo(
+    () => summarizeSelectionPatch(patchTargets, defaultOutputPatchId),
+    [patchTargets, defaultOutputPatchId],
+  );
+  const isMultiPatch = selectedCueIds.length > 1 && patchTargets.length > 1;
 
   useEffect(() => {
     listInputPatches().then(setInputPatches).catch(console.error);
-    getOutputPatches().then(setOutputPatches).catch(console.error);
-  }, []);
+    if (useWorkspaceStore.getState().outputPatches.length === 0) {
+      void refreshOutputPatches();
+    }
+  }, [refreshOutputPatches]);
 
   const selectedInput = inputPatches.find((p) => p.id === cue.input_patch_id) ?? null;
   const inputChannelCount = cue.input_channels.length || (selectedInput?.channels.length ?? 0);
@@ -88,12 +108,25 @@ export function MicTab({ cue, onSave }: Props) {
 
       {/* Output Patch */}
       <div style={fieldStyle}>
-        <div style={labelStyle}>Output Patch</div>
+        <div style={{ ...labelStyle, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <span>Output Patch</span>
+          {isMultiPatch && (
+            <span style={{ color: "var(--wc-accent)", fontWeight: 500 }}>
+              (applies to {patchTargets.length} cues)
+            </span>
+          )}
+        </div>
         <Select
           style={selectStyle}
-          value={cue.output_patch_id ?? ""}
-          onChange={(e) => onSave({ output_patch_id: e.target.value || null })}
+          value={isMultiPatch && patchSummary.kind === "mixed" ? MIXED_PATCH_VALUE : (cue.output_patch_id ?? "")}
+          onChange={(e) => {
+            if (e.target.value === MIXED_PATCH_VALUE) return;
+            onSave({ output_patch_id: e.target.value || null });
+          }}
         >
+          {isMultiPatch && patchSummary.kind === "mixed" && (
+            <option value={MIXED_PATCH_VALUE} disabled>Mixed ({patchTargets.length} cues)</option>
+          )}
           <option value="">— default —</option>
           {outputPatches.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>

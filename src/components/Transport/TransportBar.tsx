@@ -161,6 +161,8 @@ function VolumeRow({
     <div style={{ display: "flex", alignItems: "center", gap: GAP }}>
       <div style={{ width: LABEL_W, flexShrink: 0 }} />
       <input
+        data-testid="master-fader-slider"
+        data-master-db={valueDb}
         type="range"
         min={MIN_DB}
         max={MAX_DB}
@@ -177,6 +179,7 @@ function VolumeRow({
         }}
       />
       <span
+        data-testid="master-fader-readout"
         style={{
           fontSize: 10,
           color: "var(--wc-text-muted)",
@@ -293,6 +296,17 @@ export function TransportBar({ onRefresh }: Props) {
     void setMasterVolume(db).catch(console.error);
   };
 
+  useEffect(() => {
+    const onSdkCmd = (e: Event) => {
+      const detail = (e as CustomEvent<{ command?: string; volume_db?: number }>).detail;
+      if (detail?.command === "set_master_volume_db" && typeof detail.volume_db === "number") {
+        handleVolumeChange(Math.max(MIN_DB, Math.min(MAX_DB, detail.volume_db)));
+      }
+    };
+    window.addEventListener("inkue:ui-sdk-cmd", onSdkCmd);
+    return () => window.removeEventListener("inkue:ui-sdk-cmd", onSdkCmd);
+  }, []);
+
   const runningCues = cues.filter(
     (c) => c.state === "running" || c.state === "paused"
   );
@@ -332,6 +346,7 @@ export function TransportBar({ onRefresh }: Props) {
     >
       {/* GO */}
       <button
+        data-testid="transport-go-btn"
         onClick={async () => { await go().catch(console.error); onRefresh(); }}
         title="GO (Space)"
         style={{
@@ -354,6 +369,7 @@ export function TransportBar({ onRefresh }: Props) {
 
       {/* STOP */}
       <button
+        data-testid="transport-stop-btn"
         onMouseDown={(e) => {
           if (e.button !== 0) return;
           document.dispatchEvent(
@@ -391,7 +407,7 @@ export function TransportBar({ onRefresh }: Props) {
           fontWeight: 600,
           background: pauseDisabled ? "var(--wc-bg-surface)" : "#38bdf8",
           color: pauseDisabled ? "var(--wc-text-faint)" : "white",
-          border: "none",
+          border: pauseDisabled ? "1px solid var(--wc-border-strong)" : "none",
           borderRadius: 8,
           cursor: pauseDisabled ? "default" : "pointer",
           boxShadow: pauseDisabled ? "none" : "0 2px 12px #38bdf899",
@@ -405,7 +421,7 @@ export function TransportBar({ onRefresh }: Props) {
       {/* Running cue info */}
       <div style={{ flex: 1, overflow: "hidden" }}>
         {runningCues.length === 0 ? (
-          <span style={{ color: "var(--wc-border-strong)", fontSize: 18, fontWeight: 600 }}>Idle</span>
+          <span style={{ color: "var(--wc-text-muted)", fontSize: 18, fontWeight: 600 }}>Idle</span>
         ) : (
           runningCues.slice(0, 3).map((c) => (
             <div
@@ -413,7 +429,7 @@ export function TransportBar({ onRefresh }: Props) {
               style={{
                 fontSize: 16,
                 fontWeight: 600,
-                color: c.state === "paused" ? "#f97316" : "#4ade80",
+                color: c.state === "paused" ? "var(--wc-status-paused)" : "var(--wc-status-running)",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -427,7 +443,7 @@ export function TransportBar({ onRefresh }: Props) {
                   style={{
                     fontSize: 11,
                     fontWeight: 700,
-                    color: c.state === "paused" ? "#f97316" : "#4ade80",
+                    color: c.state === "paused" ? "var(--wc-status-paused)" : "var(--wc-status-running)",
                     flexShrink: 0,
                   }}
                 >
@@ -454,7 +470,7 @@ export function TransportBar({ onRefresh }: Props) {
           width: 14,
           height: 14,
           borderRadius: "50%",
-          background: oscMonitorOpen ? "var(--wc-accent)" : oscActive ? "#4ade80" : "var(--wc-bg-surface)",
+          background: oscMonitorOpen ? "var(--wc-accent)" : oscActive ? "var(--wc-status-running)" : "var(--wc-bg-surface)",
           border: `1px solid ${oscMonitorOpen ? "var(--wc-accent)" : "var(--wc-border-strong)"}`,
           flexShrink: 0,
           transition: "background 0.1s",
@@ -476,7 +492,7 @@ export function TransportBar({ onRefresh }: Props) {
           borderRadius: 4,
           background: lightingOpen ? "#a855f7" : "var(--wc-bg-surface)",
           border: `1px solid ${lightingOpen ? "#a855f7" : "var(--wc-border-strong)"}`,
-          color: lightingOpen ? "#0b0118" : "var(--wc-text-secondary)",
+          color: lightingOpen ? "#ffffff" : "var(--wc-text-secondary)",
           flexShrink: 0,
           cursor: "pointer",
         }}

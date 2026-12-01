@@ -1,13 +1,24 @@
 // A single row in the cue list table.
 
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { cueTimeline, timelinePosition } from "../../lib/timeline";
 import { PlayheadIndicator } from "./PlayheadIndicator";
 import { RunningLed } from "../common/RunningLed";
-import type { ColumnDef } from "./columns";
+import { formatStartTimeSeconds, type ColumnDef } from "./columns";
 import type { CueColorStyle, CueSummary } from "../../lib/types";
 import { useTimingStore } from "../../stores/timingStore";
 import { updateCue } from "../../lib/commands";
+import { parseClipTimeMs } from "../../lib/timeParse";
+import { isOutputPatchRoutable } from "../../lib/batchEdit";
+import { DEFAULT_CUE_COLOR_OPACITY, cueRowTextColors, cueRowTintRgba, resolveCueColorHex } from "../../lib/cueColors";
+
+function hasRoutableOutput(cue: CueSummary): boolean {
+  if (isOutputPatchRoutable(cue)) return true;
+  if (cue.cue_type === "group" && cue.children?.length) {
+    return cue.children.some(hasRoutableOutput);
+  }
+  return false;
+}
 
 function parseSeconds(s: string): number | null {
   const colonMatch = /^(\d+):(\d{1,2})(?:\.(\d+))?$/.exec(s.trim());
@@ -75,29 +86,6 @@ const CONTINUE_LABELS: Record<string, string> = {
   auto_follow: "→",
 };
 
-const COLOR_SWATCHES: Record<string, string> = {
-  none:   "transparent",
-  red:    "#ef4444",
-  orange: "#f97316",
-  yellow: "#eab308",
-  green:  "#22c55e",
-  cyan:   "#06b6d4",
-  blue:   "#3b82f6",
-  purple: "#a855f7",
-  pink:   "#ec4899",
-  white:  "#f1f5f9",
-  black:  "#334155",
-};
-
-/** `#rrggbb` -> `rgba(r, g, b, alpha)`, used to tint the whole row without
- *  drowning out the text in "full row" cue colour style. */
-function hexToRgba(hex: string, alpha: number): string {
-  const m = /^#([0-9a-f]{6})$/i.exec(hex);
-  if (!m) return hex;
-  const n = parseInt(m[1], 16);
-  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
-}
-
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
@@ -133,8 +121,14 @@ interface Props {
   onDoubleClick: (cue: CueSummary) => void;
   onContextMenu: (id: string, parentGroupId: string | null, e: React.MouseEvent) => void;
   onRefresh?: () => void;
+  /** Opens the inline Output Patch popover anchored to the clicked cell. */
+  onOpenOutputPopover?: (cue: CueSummary, anchorRect: DOMRect) => void;
   /** How the cue's colour tag is rendered — left-edge stripe, or the whole row tinted. */
   cueColorStyle?: CueColorStyle;
+  /** Opacity / intensity (0..1) for full-row cue background tinting. */
+  cueColorOpacity?: number;
+  /** Whether the active theme is light mode (adjusts translucent row tint alpha). */
+  isLightTheme?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,40 +156,74 @@ function CueRowImpl({
   onDoubleClick,
   onContextMenu,
   onRefresh,
-  cueColorStyle = "stripe",
+  onOpenOutputPopover,
+  cueColorStyle = "full_row",
+  cueColorOpacity = DEFAULT_CUE_COLOR_OPACITY,
+  isLightTheme = false,
 }: Props) {
   const timing = useTimingStore((s) => s.timings[cue.id]);
 
-  const [editingCell, setEditingCell] = useState<"pre_wait_ms" | "post_wait_ms" | "duration_ms" | "notes" | null>(null);
+  const [editingCell, setEditingCell] = useState<
+    "pre_wait_ms" | "post_wait_ms" | "duration_ms" | "start_time_ms" | "notes" | null
+  >(null);
   const [editingValue, setEditingValue] = useState("");
+  const editingDoneRef = useRef(false);
+  const [outputHover, setOutputHover] = useState(false);
 
   async function commitInlineEdit() {
-    if (!editingCell) return;
+    const cell = editingCell;
+    if (!cell || editingDoneRef.current) return;
+    editingDoneRef.current = true;
+    const rawValue = editingValue;
+    setEditingCell(null);
+
     let field: Record<string, unknown>;
-    if (editingCell === "notes") {
-      field = { notes: editingValue };
+    if (cell === "notes") {
+      field = { notes: rawValue };
+    } else if (cell === "start_time_ms") {
+      const parsed = parseClipTimeMs(rawValue);
+      if (!parsed.ok) return;
+      const nextMs = parsed.ms === null ? null : Math.max(0, parsed.ms);
+      try {
+        await updateCue(cue.id, { start_time_ms: nextMs });
+        onRefresh?.();
+      } catch (err) {
+        console.error("Failed to update start_time_ms:", err);
+      }
+      return;
     } else {
-      const ms = parseSeconds(editingValue);
-      if (ms === null) { setEditingCell(null); return; }
-      if (editingCell === "pre_wait_ms") field = { pre_wait_ms: ms };
-      else if (editingCell === "post_wait_ms") field = { post_wait_ms: ms };
+      const ms = parseSeconds(rawValue);
+      if (ms === null) return;
+      if (cell === "pre_wait_ms") field = { pre_wait_ms: ms };
+      else if (cell === "post_wait_ms") field = { post_wait_ms: ms };
       else {
         if (cue.cue_type === "wait") field = { wait_duration_ms: ms };
         else if (cue.cue_type === "fade") field = { fade_duration_ms: ms };
-        else { setEditingCell(null); return; }
+        else return;
       }
     }
-    await updateCue(cue.id, field).catch(console.error);
-    onRefresh?.();
-    setEditingCell(null);
+    try {
+      await updateCue(cue.id, field);
+      onRefresh?.();
+    } catch (err) {
+      console.error(err);
+    }
   }
 
   function startEditMs(cell: "pre_wait_ms" | "post_wait_ms" | "duration_ms", currentMs: number) {
+    editingDoneRef.current = false;
     setEditingCell(cell);
     setEditingValue((currentMs / 1000).toFixed(1));
   }
 
+  function startEditStartTime() {
+    editingDoneRef.current = false;
+    setEditingCell("start_time_ms");
+    setEditingValue(((cue.start_time_ms ?? 0) / 1000).toFixed(3));
+  }
+
   function startEditNotes() {
+    editingDoneRef.current = false;
     setEditingCell("notes");
     setEditingValue(cue.notes ?? "");
   }
@@ -210,7 +238,7 @@ function CueRowImpl({
         onBlur={() => void commitInlineEdit()}
         onKeyDown={(e) => {
           if (e.key === "Enter") { e.preventDefault(); void commitInlineEdit(); }
-          if (e.key === "Escape") { e.preventDefault(); setEditingCell(null); }
+          if (e.key === "Escape") { e.preventDefault(); editingDoneRef.current = true; setEditingCell(null); }
           e.stopPropagation();
         }}
         onClick={(e) => e.stopPropagation()}
@@ -233,22 +261,61 @@ function CueRowImpl({
       ? (timelinePosition(timeline, timing.action_elapsed_ms) / timeline.lengthMs) * 100
       : null;
 
-  const colorAccent = COLOR_SWATCHES[cue.color] ?? "transparent";
-  const fullRowTint = cueColorStyle === "full_row" && colorAccent !== "transparent"
-    ? hexToRgba(colorAccent, 0.28)
+  const colorAccent = resolveCueColorHex(cue.color) ?? "transparent";
+  const fullRowTint =
+    cueColorStyle === "full_row" && colorAccent !== "transparent"
+      ? cueRowTintRgba(cue.color, { isLight: isLightTheme, selected: isSelected, opacity: cueColorOpacity })
+      : null;
+  const tintTextColors = fullRowTint
+    ? cueRowTextColors(cue.color, { isLight: isLightTheme, selected: isSelected, opacity: cueColorOpacity })
     : null;
 
-  let bg = fullRowTint ?? "transparent";
-  if (isDragOver)      bg = "var(--wc-bg-drag-over)";
-  else if (isSelected) bg = "var(--wc-accent-dim)";
-  else if (isRunning)  bg = "var(--wc-bg-running)";
-  else if (isPaused)   bg = "var(--wc-bg-paused)";
+  let bg = isGroup ? "var(--wc-bg-group)" : "transparent";
+  if (isDragOver) {
+    bg = "var(--wc-bg-drag-over)";
+  } else if (!fullRowTint) {
+    if (isSelected) bg = "var(--wc-accent-dim)";
+    else if (isRunning) bg = "var(--wc-bg-running)";
+    else if (isPaused) bg = "var(--wc-bg-paused)";
+  }
 
   // Solid background for sticky-right cells (must be opaque to cover scrolled content).
-  const stickyBg = isRunning  ? "var(--wc-bg-running)"
-    : isPaused ? "var(--wc-bg-paused)"
-    : isGroup  ? "var(--wc-bg-group)"
+  const stickyBg = fullRowTint
+    ? isGroup
+      ? "var(--wc-bg-group)"
+      : "var(--wc-bg-app)"
+    : isRunning
+    ? "var(--wc-bg-running)"
+    : isPaused
+    ? "var(--wc-bg-paused)"
+    : isGroup
+    ? "var(--wc-bg-group)"
     : "var(--wc-bg-app)";
+
+  const rowBoxShadow = isGroupDropTarget
+    ? "inset 0 0 0 2px var(--wc-status-armed)"
+    : isDragOver
+    ? "inset 0 0 0 1px var(--wc-accent)"
+    : isSelected
+    ? fullRowTint
+      ? "inset 0 0 0 1.5px var(--wc-accent)"
+      : "inset 0 0 0 1px var(--wc-accent)"
+    : fullRowTint && isRunning
+    ? "inset 0 0 0 1.5px var(--wc-status-running)"
+    : fullRowTint && isPaused
+    ? "inset 0 0 0 1.5px var(--wc-status-paused)"
+    : "none";
+
+  const secondaryColColor = tintTextColors
+    ? tintTextColors.secondary
+    : fullRowTint
+    ? "var(--wc-text-on-tint-secondary)"
+    : "var(--wc-text-secondary)";
+  const mutedColColor = tintTextColors
+    ? tintTextColors.secondary
+    : fullRowTint
+    ? "var(--wc-text-on-tint-secondary)"
+    : "var(--wc-text-muted)";
 
   const rowStyle: React.CSSProperties = {
     ...gridStyle,
@@ -259,17 +326,14 @@ function CueRowImpl({
     paddingLeft: depth > 0 ? `${8 + depth * 20}px` : undefined,
     cursor: isDragSource ? "none" : "pointer",
     userSelect: "none",
-    background: isDragSource ? "transparent"
-      : isGroup && !isSelected ? (bg === "transparent" ? "var(--wc-bg-group)" : bg) : bg,
+    background: isDragSource ? "transparent" : bg,
     borderBottom: isDragSource ? "1px dashed var(--wc-border)"
       : isDragOver ? "1px solid var(--wc-accent)" : "1px solid var(--wc-border)",
-    boxShadow: isGroupDropTarget
-      ? "inset 0 0 0 2px #22d3ee"
-      : isDragOver
-      ? "inset 0 0 0 1px var(--wc-accent)"
-      : "none",
+    boxShadow: rowBoxShadow,
     fontSize: 13,
-    color: isDisabled ? "var(--wc-text-faint)" : "var(--wc-text)",
+    color: isDisabled
+      ? tintTextColors?.secondary ?? "var(--wc-text-faint)"
+      : tintTextColors?.primary ?? "var(--wc-text)",
     minHeight: rowHeight,
     opacity: isDragSource ? 0.15 : isDisabled ? 0.55 : 1,
     transition: "opacity 0.15s",
@@ -294,7 +358,7 @@ function CueRowImpl({
               <button
                 style={{
                   background: "none", border: "none", cursor: "pointer",
-                  color: "var(--wc-text-muted)", fontSize: 10, padding: "0 4px",
+                  color: mutedColColor, fontSize: 10, padding: "0 4px",
                   lineHeight: 1, display: "flex", alignItems: "center",
                   flexShrink: 0,
                 }}
@@ -321,7 +385,7 @@ function CueRowImpl({
 
       case "number":
         return (
-          <span style={{ fontFamily: "monospace", color: "var(--wc-text-secondary)" }}>
+          <span style={{ fontFamily: "monospace", color: secondaryColColor }}>
             {cue.number ?? ""}
           </span>
         );
@@ -336,7 +400,7 @@ function CueRowImpl({
                   inset: 0,
                   transform: `scaleX(${progressPct / 100})`,
                   transformOrigin: "left",
-                  background: "rgba(74, 222, 128, 0.28)",
+                  background: "var(--wc-progress-fill)",
                   pointerEvents: "none",
                   zIndex: 0,
                 }}
@@ -354,10 +418,10 @@ function CueRowImpl({
               }}
             >
               {isBroken && (
-                <span title="Media file missing" style={{ color: "#ef4444", flexShrink: 0, fontSize: 11, fontWeight: 700 }}>!</span>
+                <span title="Media file missing" style={{ color: "var(--wc-status-danger)", flexShrink: 0, fontSize: 11, fontWeight: 700 }}>!</span>
               )}
               {isWarning && !isBroken && (
-                <span title={cue.warning_message ?? "Warning"} style={{ color: "#eab308", flexShrink: 0, fontSize: 11, fontWeight: 700 }}>⚠</span>
+                <span title={cue.warning_message ?? "Warning"} style={{ color: "var(--wc-status-warning)", flexShrink: 0, fontSize: 11, fontWeight: 700 }}>⚠</span>
               )}
               {isDisabled && (
                 <span title="Disabled" style={{ color: "var(--wc-text-faint)", flexShrink: 0, fontSize: 10 }}>off</span>
@@ -377,7 +441,7 @@ function CueRowImpl({
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
-              color: "var(--wc-text-muted)",
+              color: mutedColColor,
               fontSize: 12,
               paddingLeft: 5,
             }}
@@ -387,22 +451,149 @@ function CueRowImpl({
           </span>
         );
 
-      case "output":
+      case "output": {
+        const outputInteractive = Boolean(onOpenOutputPopover) && hasRoutableOutput(cue);
+        if (!outputInteractive) {
+          return (
+            <span
+              style={{
+                display: "block",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: mutedColColor,
+                fontSize: 12,
+                paddingLeft: 5,
+              }}
+            >
+              {cue.output_patch_name ?? ""}
+            </span>
+          );
+        }
         return (
-          <span
+          <div
+            title={cue.output_patch_name ? `${cue.output_patch_name} — click to change output patch` : "Change output patch"}
+            onMouseEnter={() => setOutputHover(true)}
+            onMouseLeave={() => setOutputHover(false)}
+            onClick={(e) => {
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              if (isSelected) {
+                e.stopPropagation();
+                onOpenOutputPopover?.(cue, e.currentTarget.getBoundingClientRect());
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onOpenOutputPopover?.(cue, e.currentTarget.getBoundingClientRect());
+            }}
             style={{
-              display: "block",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              color: "var(--wc-text-muted)",
-              fontSize: 12,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 2,
+              height: "100%",
               paddingLeft: 5,
+              paddingRight: 2,
+              borderRadius: 3,
+              background: outputHover ? "var(--wc-bg-hover)" : "transparent",
+              transition: "background 0.1s",
+              overflow: "hidden",
             }}
           >
-            {cue.output_patch_name ?? ""}
-          </span>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: outputHover ? "var(--wc-text)" : mutedColColor,
+                fontSize: 12,
+              }}
+            >
+              {cue.output_patch_name ?? ""}
+            </span>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label="Change output patch"
+              title="Change output patch"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const cellRect =
+                  e.currentTarget.parentElement?.getBoundingClientRect() ??
+                  e.currentTarget.getBoundingClientRect();
+                onOpenOutputPopover?.(cue, cellRect);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              style={{
+                flexShrink: 0,
+                background: "none",
+                border: "none",
+                padding: "0 3px",
+                margin: 0,
+                cursor: "pointer",
+                color: outputHover ? "var(--wc-text)" : mutedColColor,
+                opacity: outputHover || isSelected ? 0.9 : 0.45,
+                fontSize: 10,
+                lineHeight: 1,
+                display: "flex",
+                alignItems: "center",
+                height: "100%",
+              }}
+            >
+              ▾
+            </button>
+          </div>
         );
+      }
+
+      case "start_time": {
+        const formatted = formatStartTimeSeconds(cue.start_time_ms, cue.cue_type);
+        if (!formatted) return null;
+        if (editingCell === "start_time_ms") return inlineInput();
+        const hasStandbyPlayhead =
+          cue.cue_type === "audio" &&
+          cue.playhead_time_ms != null &&
+          cue.playhead_time_ms > (cue.start_time_ms ?? 0);
+        const tooltip = hasStandbyPlayhead
+          ? `${formatted.tooltip}\nStandby playhead: ${(cue.playhead_time_ms! / 1000).toFixed(3)}s (GO starts here)`
+          : formatted.tooltip;
+        return (
+          <div
+            title={tooltip}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              startEditStartTime();
+            }}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 4,
+              height: "100%",
+              paddingRight: 8,
+              cursor: "text",
+              fontSize: 12,
+              fontVariantNumeric: "tabular-nums",
+              color: formatted.isZero
+                ? (tintTextColors?.secondary ?? "var(--wc-text-faint)")
+                : (tintTextColors?.primary ?? "var(--wc-text)"),
+            }}
+          >
+            {hasStandbyPlayhead && (
+              <span
+                aria-hidden="true"
+                style={{ color: "var(--wc-status-armed)", fontSize: 12, lineHeight: 1, flexShrink: 0 }}
+              >
+                •
+              </span>
+            )}
+            <span>{formatted.text}</span>
+          </div>
+        );
+      }
 
       case "type":
         return (
@@ -416,7 +607,7 @@ function CueRowImpl({
         return (
           <div
             onDoubleClick={(e) => { e.stopPropagation(); startEditMs("pre_wait_ms", cue.pre_wait_ms ?? 0); }}
-            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: "text", color: "var(--wc-text-secondary)", fontSize: 12 }}
+            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: "text", color: secondaryColColor, fontSize: 12 }}
           >
             {cue.pre_wait_ms ? `${(cue.pre_wait_ms / 1000).toFixed(1)}s` : ""}
           </div>
@@ -428,7 +619,7 @@ function CueRowImpl({
         return (
           <div
             onDoubleClick={canEdit ? (e) => { e.stopPropagation(); startEditMs("duration_ms", cue.duration_ms ?? 0); } : undefined}
-            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: canEdit ? "text" : "default", color: cue.is_loading ? "#f59e0b" : "var(--wc-text-secondary)", fontSize: 12 }}
+            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: canEdit ? "text" : "default", color: cue.is_loading ? "var(--wc-status-warning)" : secondaryColColor, fontSize: 12 }}
           >
             {cue.is_loading
               ? "Loading…"
@@ -444,7 +635,7 @@ function CueRowImpl({
         return (
           <div
             onDoubleClick={(e) => { e.stopPropagation(); startEditMs("post_wait_ms", cue.post_wait_ms ?? 0); }}
-            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: "text", color: "var(--wc-text-secondary)", fontSize: 12 }}
+            style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", height: "100%", paddingRight: 8, cursor: "text", color: secondaryColColor, fontSize: 12 }}
           >
             {cue.post_wait_ms ? `${(cue.post_wait_ms / 1000).toFixed(1)}s` : ""}
           </div>
@@ -452,7 +643,7 @@ function CueRowImpl({
 
       case "continue":
         return (
-          <span style={{ display: "block", textAlign: "center", color: "var(--wc-text-muted)" }}>
+          <span style={{ display: "block", textAlign: "center", color: mutedColColor }}>
             {CONTINUE_LABELS[cue.continue_mode] ?? ""}
           </span>
         );
@@ -467,7 +658,7 @@ function CueRowImpl({
               display: "flex", alignItems: "center",
               height: "100%", paddingLeft: 5,
               overflow: "hidden", cursor: "text",
-              color: "var(--wc-text-muted)", fontSize: 12,
+              color: mutedColColor, fontSize: 12,
             }}
           >
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -494,8 +685,19 @@ function CueRowImpl({
       onDoubleClick={() => onDoubleClick(cue)}
       onContextMenu={(e) => onContextMenu(cue.id, parentGroupId ?? null, e)}
     >
+      {/* Translucent full-row color wash (zIndex 0) — strictly below accent bar & cells */}
+      {!isDragSource && fullRowTint && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: fullRowTint,
+            pointerEvents: "none",
+            zIndex: 0,
+          }}
+        />
+      )}
       {/* Color indicator strip — shifts right with nesting depth (4 px per level).
-          z-index 0 keeps it below column content (playhead indicator, etc.).
           Always drawn — "full row" adds a background tint on top of this, it
           doesn't replace it. */}
       <div
@@ -507,7 +709,7 @@ function CueRowImpl({
           width: 4,
           background: colorAccent,
           pointerEvents: "none",
-          zIndex: 0,
+          zIndex: 1,
         }}
       />
       {visibleDefs.map((col) => (
@@ -517,14 +719,15 @@ function CueRowImpl({
             position: "sticky",
             right: 0,
             zIndex: 2,
-            background: stickyBg,
+            backgroundColor: stickyBg,
+            backgroundImage: fullRowTint ? `linear-gradient(${fullRowTint}, ${fullRowTint})` : undefined,
             boxShadow: "-4px 0 8px rgba(0,0,0,0.18)",
             alignSelf: "stretch",
           } : {
             minWidth: 0,
             overflow: "hidden",
             position: "relative",
-            zIndex: 1,
+            zIndex: 2,
             alignSelf: "stretch",
           }}
         >

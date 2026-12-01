@@ -7,8 +7,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import type { BatchEdit, BatchEditKind, CueJson } from "../../lib/batchEdit";
-import { TARGETING_PRESETS, countSupporting } from "../../lib/batchEdit";
-import { addCue, getOutputPatches, removeCueFromGroup, ungroup } from "../../lib/commands";
+import {
+  TARGETING_PRESETS,
+  countSupporting,
+  expandOutputPatchTargets,
+  summarizeSelectionPatch,
+} from "../../lib/batchEdit";
+import { addCue, removeCueFromGroup, ungroup } from "../../lib/commands";
 import {
   applyBatchEdit,
   createTargetingCue,
@@ -18,6 +23,7 @@ import {
   loadCueJson,
   movePlayheadToSelection,
   renumberSelection,
+  setSelectionOutputPatch,
 } from "../../lib/cueOperations";
 import type { CueSummary, CueType, OutputPatch } from "../../lib/types";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
@@ -50,10 +56,12 @@ const FLYOUT_ROOM_PX = 380;
 
 export function CueContextMenu({ menu, flatItems, onClose, onRefresh }: Props) {
   const [cueJson, setCueJson] = useState<CueJson[] | null>(null);
-  const [outputPatches, setOutputPatches] = useState<OutputPatch[]>([]);
   const [prompt, setPrompt] = useState<{ kind: BatchEditKind; prompt: BatchValuePrompt } | null>(null);
   const [renumberOpen, setRenumberOpen] = useState(false);
+  const outputPatches = useWorkspaceStore((s) => s.outputPatches);
+  const defaultOutputPatchId = useWorkspaceStore((s) => s.defaultOutputPatchId);
   const videoOutputs = useWorkspaceStore((s) => s.videoOutputs);
+  const allCues = useWorkspaceStore((s) => s.cues);
   const confirmBeforeDelete = useWorkspaceStore((s) => s.generalPrefs.confirm_before_delete);
 
   const { targetIds } = menu;
@@ -63,9 +71,6 @@ export function CueContextMenu({ menu, flatItems, onClose, onRefresh }: Props) {
     if (targetIds.length === 0) return;
     loadCueJson(targetIds)
       .then((cues) => { if (!cancelled) setCueJson(cues); })
-      .catch(console.error);
-    getOutputPatches()
-      .then((patches) => { if (!cancelled) setOutputPatches(patches); })
       .catch(console.error);
     return () => { cancelled = true; };
   }, [targetKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -86,7 +91,12 @@ export function CueContextMenu({ menu, flatItems, onClose, onRefresh }: Props) {
     onClose();
     void Promise.resolve(action()).catch(console.error);
   };
-  const applyEdit = (edit: BatchEdit) => run(() => applyBatchEdit(targetIds, edit, onRefresh));
+  const applyEdit = (edit: BatchEdit) =>
+    run(() =>
+      edit.kind === "output_patch"
+        ? setSelectionOutputPatch(targetIds, edit.patchId, onRefresh)
+        : applyBatchEdit(targetIds, edit, onRefresh),
+    );
   const askValue = (kind: BatchEditKind, valuePrompt: BatchValuePrompt) => setPrompt({ kind, prompt: valuePrompt });
 
   if (prompt && cueJson) {
@@ -132,9 +142,11 @@ export function CueContextMenu({ menu, flatItems, onClose, onRefresh }: Props) {
             clicked={clicked}
             menu={menu}
             flatItems={flatItems}
+            allCues={allCues}
             cueJson={cueJson}
             openLeft={openLeft}
             outputPatches={outputPatches}
+            defaultOutputPatchId={defaultOutputPatchId}
             videoOutputs={videoOutputs}
             confirmBeforeDelete={confirmBeforeDelete}
             run={run}
@@ -153,9 +165,11 @@ interface BodyProps {
   clicked: { cue: CueSummary; parentGroupId: string | null };
   menu: CueContextMenuState;
   flatItems: Props["flatItems"];
+  allCues: CueSummary[];
   cueJson: CueJson[] | null;
   openLeft: boolean;
   outputPatches: OutputPatch[];
+  defaultOutputPatchId: string | null;
   videoOutputs: ReturnType<typeof useWorkspaceStore.getState>["videoOutputs"];
   confirmBeforeDelete: boolean;
   run: (action: () => Promise<unknown> | void) => void;
@@ -166,14 +180,25 @@ interface BodyProps {
 }
 
 function CueMenuBody(props: BodyProps) {
-  const { clicked, menu, flatItems, cueJson, openLeft, run, onRefresh } = props;
+  const { clicked, menu, flatItems, allCues, cueJson, openLeft, run, onRefresh } = props;
   const { targetIds } = menu;
   const count = targetIds.length;
   const multiple = count > 1;
   const inGroup = clicked.parentGroupId !== null;
   const assignType = mediaTypeOf(clicked.cue.cue_type);
-  const topLevelIndex = useWorkspaceStore.getState().cues.findIndex((c) => c.id === clicked.cue.id);
+  const topLevelIndex = allCues.findIndex((c) => c.id === clicked.cue.id);
   const presets = cueJson ? TARGETING_PRESETS.filter((preset) => cueJson.some(preset.appliesTo)) : [];
+  // When only Group(s) are selected, BatchEditMenu hides "Output Patch" because
+  // GroupCue has no `output_patch_id`. Surface it here if the group contains
+  // routable descendants so the operator can still re-patch the group in 1 click.
+  const expandedPatchTargets = expandOutputPatchTargets(targetIds, allCues);
+  const showGroupPatchSubmenu =
+    cueJson !== null &&
+    countSupporting("output_patch", cueJson) === 0 &&
+    expandedPatchTargets.length > 0;
+  const groupPatchSummary = showGroupPatchSubmenu
+    ? summarizeSelectionPatch(expandedPatchTargets, props.defaultOutputPatchId)
+    : null;
 
   return (
     <>
@@ -192,14 +217,38 @@ function CueMenuBody(props: BodyProps) {
       )}
 
       {cueJson ? (
-        <BatchEditMenu
-          cues={cueJson}
-          openLeft={openLeft}
-          outputPatches={props.outputPatches}
-          videoOutputs={props.videoOutputs}
-          onApply={props.onApply}
-          onPrompt={props.onPrompt}
-        />
+        <>
+          <BatchEditMenu
+            cues={cueJson}
+            openLeft={openLeft}
+            outputPatches={props.outputPatches}
+            videoOutputs={props.videoOutputs}
+            onApply={props.onApply}
+            onPrompt={props.onPrompt}
+          />
+          {showGroupPatchSubmenu && groupPatchSummary && (
+            <CtxSubmenu
+              label="Output Patch"
+              openLeft={openLeft}
+              hint={`${expandedPatchTargets.length}`}
+            >
+              <CtxItem
+                label="Default"
+                checked={groupPatchSummary.kind === "uniform" && groupPatchSummary.patchId === null}
+                onClick={() => props.onApply({ kind: "output_patch", patchId: null })}
+              />
+              {props.outputPatches.length > 0 && <CtxSeparator />}
+              {props.outputPatches.map((patch) => (
+                <CtxItem
+                  key={patch.id}
+                  label={patch.name}
+                  checked={groupPatchSummary.kind === "uniform" && groupPatchSummary.patchId === patch.id}
+                  onClick={() => props.onApply({ kind: "output_patch", patchId: patch.id })}
+                />
+              ))}
+            </CtxSubmenu>
+          )}
+        </>
       ) : (
         <CtxItem label="Loading…" disabled onClick={() => {}} />
       )}

@@ -79,7 +79,7 @@ export function Select({ value, onChange, style, disabled, children }: SelectPro
             borderRadius: 5,
             overflow: "auto",
             maxHeight: 240,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.6)",
+            boxShadow: "var(--wc-shadow-menu)",
           }}
         >
           {options.map((o) => (

@@ -137,7 +137,7 @@ export function TriggersTab({ cue, onSave }: Props) {
           </div>
 
           {trigger && (
-            <div style={{ fontSize: 11, color: "#22c55e", fontFamily: "monospace", marginBottom: 8 }}>
+            <div style={{ fontSize: 11, color: "var(--wc-status-running)", fontFamily: "monospace", marginBottom: 8 }}>
               ✓ {trigger.real_time ? `${trigger.position} ms` : trigger.position}
             </div>
           )}

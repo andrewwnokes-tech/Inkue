@@ -40,6 +40,7 @@ interface Props {
   title?: string;
   placeholder?: string;
   autoFocus?: boolean;
+  "data-testid"?: string;
 }
 
 export function DragNumber({
@@ -55,6 +56,7 @@ export function DragNumber({
   title,
   placeholder,
   autoFocus,
+  "data-testid": dataTestId,
 }: Props) {
   const [dragging, setDragging] = useState(false);
   const [hover, setHover] = useState(false);
@@ -137,15 +139,19 @@ export function DragNumber({
         disabled={disabled}
         title={title}
         placeholder={placeholder}
+        data-testid={dataTestId}
         autoFocus={autoFocus}
         onChange={(e) => { if (!controlled) setInternal(e.target.value); onChange?.(e); }}
         onBlur={onBlur}
         onKeyDown={(e) => {
           if (e.key === "ArrowUp") { e.preventDefault(); nudge(1, e.shiftKey); }
           if (e.key === "ArrowDown") { e.preventDefault(); nudge(-1, e.shiftKey); }
-          // Enter commits exactly like leaving the field — blurring fires the
-          // one `onBlur` save path every caller already has.
-          if (e.key === "Enter") e.currentTarget.blur();
+          // Enter commits exactly like leaving the field — call onBlur directly
+          // too in case the window lacks OS focus when driven via UISDK.
+          if (e.key === "Enter") {
+            onBlur?.({ target: { value: e.currentTarget.value } });
+            e.currentTarget.blur();
+          }
         }}
         style={{
           width: "100%",

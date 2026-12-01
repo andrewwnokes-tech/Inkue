@@ -203,3 +203,55 @@ pub fn save_tc_config(config: &TcMachineConfig) -> anyhow::Result<()> {
     std::fs::write(&path, json)?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// AI / MCP / Local API server config
+// ---------------------------------------------------------------------------
+
+fn default_mcp_enabled() -> bool {
+    true
+}
+
+fn default_mcp_port() -> u16 {
+    19520
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct McpServerConfig {
+    /// Whether the local HTTP API & MCP server accepts external LLM requests.
+    /// Can be toggled off during showtime so no mid-show edits or triggers happen.
+    #[serde(default = "default_mcp_enabled")]
+    pub enabled: bool,
+    /// Localhost TCP port (127.0.0.1:<port>) for HTTP API and MCP Streamable HTTP.
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: 19520,
+        }
+    }
+}
+
+fn mcp_config_path() -> std::path::PathBuf {
+    config_base_dir().join("Inkue").join("mcp.json")
+}
+
+pub fn load_mcp_config() -> McpServerConfig {
+    std::fs::read_to_string(mcp_config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_mcp_config(config: &McpServerConfig) -> anyhow::Result<()> {
+    let path = mcp_config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(config)?)?;
+    Ok(())
+}

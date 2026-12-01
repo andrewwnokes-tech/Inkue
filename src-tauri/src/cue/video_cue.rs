@@ -274,12 +274,14 @@ impl VideoCue {
 
         if let Some(end) = self.end_time {
             let end_frame = (end.as_secs_f64() * self.decoded_sample_rate as f64) as u64;
+            voice.inner.set_end_frame_atomic(Some(end_frame));
             // SAFETY: written once before submission; the RT thread never sees
             // this voice until play_voice_paused pushes it.
             unsafe { *voice.inner.end_frame.get() = Some(end_frame); }
         }
         if let Some(start) = self.start_time {
             let start_frame = (start.as_secs_f64() * self.decoded_sample_rate as f64) as u64;
+            voice.inner.set_start_frame(start_frame);
             voice.frame_pos.store(start_frame, std::sync::atomic::Ordering::Relaxed);
         }
 
@@ -763,6 +765,18 @@ impl Cue for VideoCue {
 
     fn file_duration(&self) -> Option<Duration> {
         self.cached_duration
+    }
+
+    fn clip_duration(&self) -> Option<Duration> {
+        self.cached_duration.map(|d| {
+            let start = self.start_time.unwrap_or(Duration::ZERO).min(d);
+            let end = self.end_time.unwrap_or(d).min(d).max(start);
+            end.saturating_sub(start)
+        })
+    }
+
+    fn start_time(&self) -> Option<Duration> {
+        self.start_time
     }
 
     fn runtime_state(&self) -> RuntimeState {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Inkue",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "identifier": "com.inkue.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -71,9 +71,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU5MEI3MkI2RTFEMTdCNApSV1MwRngxdUs3ZVFCUVJLMDVVOTZROG42Q3JTdysrNWlZWUl5Tnk1ZG9qU3F5Y2FQQVZTTXJkKwo=",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyMjBEQUVGOEM5NEIxOUQKUldTZHNaU003OW9nVXIxSHBpdVJFdmc5ekN2UldvcEd6NkJsZE1HQ00xUzhCZ0g4eG5iTTlPSEsK",
       "endpoints": [
-        "https://github.com/FonograF/Inkue/releases/latest/download/latest.json"
+        "https://github.com/andrewwnokes-tech/Inkue/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

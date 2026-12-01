@@ -43,7 +43,11 @@ pub(super) fn overlay_event_loop(lib: Arc<MpvLib>, ctx: Arc<MpvCtx>, label: Stri
                     "fatal" | "error" => log::error!("[mpv:{label}] {trimmed}"),
                     "warn" => log::warn!("[mpv:{label}] {trimmed}"),
                     "info" => log::info!("[mpv:{label}] {trimmed}"),
-                    _ => log::debug!("[mpv:{label}] {trimmed}"),
+                    _ => {
+                        if !trimmed.contains("Set property: osd-msg1=") {
+                            log::debug!("[mpv:{label}] {trimmed}");
+                        }
+                    }
                 }
                 // libavcodec logging is process-global: mpv routes it to the
                 // **first** core created, which is an overlay context — so a

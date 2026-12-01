@@ -1,10 +1,10 @@
 // Root application layout — mirrors QLab's three-zone layout.
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { Fragment, useEffect, useState, useCallback, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { CueListView } from "./components/CueList/CueListView";
+import { CueListView, type DropNotice } from "./components/CueList/CueListView";
 import { ActionMenu } from "./components/CueList/ActionMenu";
 import { EditMenu } from "./components/MenuBar/EditMenu";
 import { CartView } from "./components/CueList/CartView";
@@ -18,7 +18,8 @@ import { TransportBar } from "./components/Transport/TransportBar";
 import { useTauriEvents } from "./hooks/useTauriEvents";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useWorkspaceStore } from "./stores/workspaceStore";
-import { addCue, collectAndSave, importQlabWorkspace, saveWorkspace, loadWorkspace, newWorkspace, setPlayhead, toggleOutputWindow, getOutputWindowVisible, openPreferencesWindow, getCueLists, checkRecovery, restoreRecovery, discardRecovery } from "./lib/commands";
+import { addCue, collectAndSave, importQlabWorkspace, saveWorkspace, loadWorkspace, newWorkspace, setPlayhead, toggleOutputWindow, getOutputWindowVisible, openPreferencesWindow, getCueLists, checkRecovery, restoreRecovery, discardRecovery, getMcpConfig, setMcpConfig, updateDisplayPreferences } from "./lib/commands";
+import { initUiSdk } from "./lib/uiSdk";
 import { AboutDialog } from "./components/About/AboutDialog";
 import { UpdateDialog } from "./components/Update/UpdateDialog";
 import { useUpdateStore } from "./stores/updateStore";
@@ -26,7 +27,7 @@ import { InkueMark } from "./components/common/InkueMark";
 import { PreflightModal } from "./components/Preflight/PreflightModal";
 import { LogViewerModal } from "./components/Logs/LogViewerModal";
 import { HealthBanner } from "./components/Health/HealthBanner";
-import type { CollectReport, ImportReport, RecoveryInfo, CueType } from "./lib/types";
+import type { CollectReport, ImportReport, McpServerConfig, RecoveryInfo, CueType, ThemePreference } from "./lib/types";
 import { QlabImportDialog } from "./components/Import/QlabImportDialog";
 import type { CueSummary } from "./lib/types";
 import { COMMAND_CUE_TYPES, CUE_TYPE_COLORS } from "./lib/types";
@@ -116,7 +117,7 @@ function CloseConfirmDialog({
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)",
+        background: "var(--wc-backdrop)",
         display: "flex", alignItems: "center", justifyContent: "center",
       }}
     >
@@ -124,7 +125,7 @@ function CloseConfirmDialog({
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 10, padding: "28px 32px", width: 360,
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ fontSize: 15, fontWeight: 600, color: "var(--wc-text-bright)", marginBottom: 8 }}>
@@ -192,7 +193,7 @@ function RecoveryDialog({
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)",
+        background: "var(--wc-backdrop)",
         display: "flex", alignItems: "center", justifyContent: "center",
       }}
     >
@@ -200,7 +201,7 @@ function RecoveryDialog({
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 10, padding: "28px 32px", width: 380,
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ fontSize: 15, fontWeight: 600, color: "var(--wc-text-bright)", marginBottom: 8 }}>
@@ -270,7 +271,7 @@ function GotoDialog({
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-text-faint)",
           borderRadius: 8, padding: "16px 20px", width: 280,
-          boxShadow: "0 12px 40px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -318,7 +319,7 @@ function CollectResultDialog({
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)", display: "flex",
+        background: "var(--wc-backdrop)", display: "flex",
         alignItems: "center", justifyContent: "center",
       }}
       onClick={onClose}
@@ -328,7 +329,7 @@ function CollectResultDialog({
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 10, padding: "24px 28px", maxWidth: 520, width: "90%",
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <h3 style={{ margin: "0 0 16px", fontSize: 15, color: "var(--wc-text)" }}>
@@ -341,7 +342,7 @@ function CollectResultDialog({
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, marginBottom: 16 }}>
           <div style={{ color: "var(--wc-text)" }}>
-            <span style={{ color: "#4ade80" }}>✓</span>{" "}
+            <span style={{ color: "var(--wc-status-running)" }}>✓</span>{" "}
             {report.files_copied} file{report.files_copied !== 1 ? "s" : ""} copied
           </div>
           {report.files_skipped > 0 && (
@@ -350,7 +351,7 @@ function CollectResultDialog({
             </div>
           )}
           {hasMissing && (
-            <div style={{ color: "#f87171" }}>
+            <div style={{ color: "var(--wc-status-danger)" }}>
               ⚠ {report.files_missing.length} file{report.files_missing.length !== 1 ? "s" : ""} missing from disk
             </div>
           )}
@@ -363,7 +364,7 @@ function CollectResultDialog({
             maxHeight: 140, overflowY: "auto",
           }}>
             {report.files_missing.map((p) => (
-              <div key={p} style={{ fontSize: 11, color: "#fca5a5", fontFamily: "monospace", wordBreak: "break-all", marginBottom: 4 }}>
+              <div key={p} style={{ fontSize: 11, color: "var(--wc-badge-err-text)", fontFamily: "monospace", wordBreak: "break-all", marginBottom: 4 }}>
                 {p}
               </div>
             ))}
@@ -485,7 +486,7 @@ function FileMenu({
             position: "absolute", left: 0, top: "100%", marginTop: 2,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)", borderRadius: 6,
             padding: "4px 0", minWidth: 220,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.7)", zIndex: 9999,
+            boxShadow: "var(--wc-shadow-menu)", zIndex: 9999,
           }}
         >
           {menuItems.map((item, i) =>
@@ -530,6 +531,7 @@ interface ViewMenuItem {
   checked: boolean;
   onClick: () => void;
   shortcut?: string;
+  separatorBefore?: boolean;
 }
 
 function ViewMenu({ items }: { items: ViewMenuItem[] }) {
@@ -559,31 +561,35 @@ function ViewMenu({ items }: { items: ViewMenuItem[] }) {
             position: "absolute", left: 0, top: "100%", marginTop: 2,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)", borderRadius: 6,
             padding: "4px 0", minWidth: 200,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.7)", zIndex: 9999,
+            boxShadow: "var(--wc-shadow-menu)", zIndex: 9999,
           }}
         >
           {items.map((item) => (
-            <button
-              key={item.label}
-              onMouseEnter={() => setHovered(item.label)}
-              onMouseLeave={() => setHovered(null)}
-              onClick={(e) => { e.stopPropagation(); close(); item.onClick(); }}
-              style={{
-                display: "flex", alignItems: "center", gap: 8,
-                width: "100%", padding: "6px 14px",
-                background: hovered === item.label ? "var(--wc-bg-hover)" : "transparent",
-                border: "none", color: "var(--wc-text)", fontSize: 13,
-                cursor: "pointer", textAlign: "left",
-              }}
-            >
-              <span style={{ width: 14, textAlign: "center", color: "var(--wc-text-secondary)" }}>
-                {item.checked ? "✓" : ""}
-              </span>
-              <span style={{ flex: 1 }}>{item.label}</span>
-              {item.shortcut && (
-                <span style={{ color: "var(--wc-text-muted)", fontSize: 11 }}>{item.shortcut}</span>
+            <Fragment key={item.label}>
+              {item.separatorBefore && (
+                <div style={{ height: 1, background: "var(--wc-border-strong)", margin: "4px 0" }} />
               )}
-            </button>
+              <button
+                onMouseEnter={() => setHovered(item.label)}
+                onMouseLeave={() => setHovered(null)}
+                onClick={(e) => { e.stopPropagation(); close(); item.onClick(); }}
+                style={{
+                  display: "flex", alignItems: "center", gap: 8,
+                  width: "100%", padding: "6px 14px",
+                  background: hovered === item.label ? "var(--wc-bg-hover)" : "transparent",
+                  border: "none", color: "var(--wc-text)", fontSize: 13,
+                  cursor: "pointer", textAlign: "left",
+                }}
+              >
+                <span style={{ width: 14, textAlign: "center", color: "var(--wc-text-secondary)" }}>
+                  {item.checked ? "✓" : ""}
+                </span>
+                <span style={{ flex: 1 }}>{item.label}</span>
+                {item.shortcut && (
+                  <span style={{ color: "var(--wc-text-muted)", fontSize: 11 }}>{item.shortcut}</span>
+                )}
+              </button>
+            </Fragment>
           ))}
         </div>
       )}
@@ -742,7 +748,7 @@ function pulseButton(el: HTMLElement) {
 }
 
 export default function App() {
-  const { refreshCues, refreshWorkspaceInfo, refreshValidation, refreshHealth, brokenCueIds, loadGeneralPrefs, loadDisplayPrefs, displayPrefs, workspaceInfo, selectedCueId, selectedCueIds, cues, cueLists, activeCueListId } =
+  const { refreshCues, refreshWorkspaceInfo, refreshValidation, refreshHealth, brokenCueIds, loadGeneralPrefs, loadDisplayPrefs, displayPrefs, workspaceInfo, selectedCueId, selectedCueIds, cues, cueLists, activeCueListId, cueDataRevision } =
     useWorkspaceStore();
 
   const [inspectorOpen, setInspectorOpen]         = useState(() => loadUiLayout().inspectorOpen);
@@ -762,7 +768,8 @@ export default function App() {
   const [pendingUnsavedAction, setPendingUnsavedAction] = useState<(() => void) | null>(null);
   const [gotoOpen, setGotoOpen]                   = useState(false);
   const [outputSurfaceVisible, setOutputSurfaceVisible] = useState(false);
-  const [loadError, setLoadError]                 = useState<string | null>(null);
+  const [mcpConfig, setMcpConfigState] = useState<McpServerConfig>({ enabled: true, port: 19520 });
+  const [toasts, setToasts]                       = useState<Array<DropNotice & { id: string }>>([]);
   const [saveError, setSaveError]                 = useState<string | null>(null);
   const [collectReport, setCollectReport]         = useState<CollectReport | null>(null);
   const [importReport, setImportReport]           = useState<ImportReport | null>(null);
@@ -772,6 +779,9 @@ export default function App() {
   const [logsOpen, setLogsOpen]                   = useState(false);
   const [searchQuery, setSearchQuery]             = useState("");
   const [recoveryInfo, setRecoveryInfo]           = useState<RecoveryInfo | null>(null);
+  const [systemDark, setSystemDark]               = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : true
+  );
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Persist panel visibility + inspector width across launches.
@@ -813,6 +823,7 @@ export default function App() {
     if (theme === "system") {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       const apply = (dark: boolean) => {
+        setSystemDark(dark);
         const effective = dark ? "dark" : "light";
         root.setAttribute("data-theme", effective);
         try { localStorage.setItem("wc_theme", effective); } catch { /* ignore */ }
@@ -826,6 +837,33 @@ export default function App() {
       try { localStorage.setItem("wc_theme", theme); } catch { /* ignore */ }
     }
   }, [displayPrefs.theme]);
+
+  const handleSetTheme = useCallback((nextTheme: ThemePreference) => {
+    const currentPrefs = useWorkspaceStore.getState().displayPrefs;
+    const nextPrefs = { ...currentPrefs, theme: nextTheme };
+    useWorkspaceStore.getState().setDisplayPrefs(nextPrefs);
+    void updateDisplayPreferences(nextPrefs)
+      .then(() => emit("preferences-applied"))
+      .catch(console.error);
+  }, []);
+
+  const currentTheme: ThemePreference = displayPrefs.theme ?? "system";
+  const effectiveTheme = currentTheme === "system" ? (systemDark ? "dark" : "light") : currentTheme;
+  const THEME_CYCLE: ThemePreference[] = ["dark", "navy", "light_gray", "light"];
+  const currentCycleIndex = THEME_CYCLE.indexOf(effectiveTheme as ThemePreference);
+  const nextCycleTheme = THEME_CYCLE[(currentCycleIndex + 1) % THEME_CYCLE.length];
+  const THEME_PILL_LABELS: Record<string, string> = {
+    dark: "🌙 Dark",
+    navy: "🌘 Navy",
+    light_gray: "◐ Light Gray",
+    light: "☀ Light",
+  };
+  const THEME_NAMES: Record<string, string> = {
+    dark: "Dark",
+    navy: "Navy",
+    light_gray: "Light Gray",
+    light: "Light",
+  };
 
   // Bootstrap
   useEffect(() => {
@@ -843,14 +881,33 @@ export default function App() {
     void refreshValidation();
     void refreshHealth();
     void useWorkspaceStore.getState().refreshVideoOutputs();
+    void useWorkspaceStore.getState().refreshOutputPatches();
     loadGeneralPrefs();
     loadDisplayPrefs();
     void getOutputWindowVisible().then(setOutputSurfaceVisible);
+    void getMcpConfig().then(setMcpConfigState).catch(console.error);
+
+    const disposeUiSdk = initUiSdk();
+    const onSdkCmd = (e: Event) => {
+      const detail = (e as CustomEvent<{ command?: string }>).detail;
+      if (detail?.command === "open_inspector") {
+        setInspectorOpen(true);
+      }
+    };
+    window.addEventListener("inkue:ui-sdk-cmd", onSdkCmd);
 
     const unlistenVisible = listen<boolean>("output-window-visible", (e) => {
       setOutputSurfaceVisible(e.payload);
     });
-    return () => { void unlistenVisible.then((u) => u()).catch(console.error); };
+    const unlistenMcp = listen<McpServerConfig>("mcp-config-changed", (e) => {
+      setMcpConfigState(e.payload);
+    });
+    return () => {
+      disposeUiSdk();
+      window.removeEventListener("inkue:ui-sdk-cmd", onSdkCmd);
+      void unlistenVisible.then((u) => u()).catch(console.error);
+      void unlistenMcp.then((u) => u()).catch(console.error);
+    };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // One-time crash-recovery prompt: a snapshot left by a previous session means
@@ -864,17 +921,46 @@ export default function App() {
       .catch((err) => console.error("recovery check failed", err));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const toastSeqRef = useRef(0);
+  const pushToast = useCallback((notice: DropNotice) => {
+    const id = `toast-${++toastSeqRef.current}`;
+    setToasts((prev) => {
+      const exists = prev.some(
+        (t) =>
+          t.level === notice.level &&
+          t.title === notice.title &&
+          t.message === notice.message,
+      );
+      if (exists) return prev;
+      return [...prev.slice(-5), { ...notice, id }];
+    });
+    if (notice.level === "warning") {
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 8000);
+    }
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const handleRecover = useCallback(async () => {
     setRecoveryInfo(null);
     try {
       await restoreRecovery();
       await refreshCues();
       await refreshWorkspaceInfo();
+      void useWorkspaceStore.getState().refreshOutputPatches();
     } catch (err) {
       console.error("restore recovery failed", err);
-      setLoadError(`Recovery failed: ${String(err)}`);
+      pushToast({
+        level: "error",
+        title: "Recovery failed",
+        message: String(err),
+      });
     }
-  }, [refreshCues, refreshWorkspaceInfo]);
+  }, [refreshCues, refreshWorkspaceInfo, pushToast]);
 
   const handleDiscardRecovery = useCallback(async () => {
     setRecoveryInfo(null);
@@ -971,11 +1057,15 @@ export default function App() {
           setImportReport(await importQlabWorkspace(path));
           setSearchQuery("");
         } catch (err) {
-          setLoadError(String(err));
+          pushToast({
+            level: "error",
+            title: "Failed to import QLab workspace",
+            message: String(err),
+          });
         }
       })();
     });
-  }, [guardUnsaved]);
+  }, [guardUnsaved, pushToast]);
 
   const handleCollectAndSave = useCallback(async () => {
     const dir = await openDialog({ directory: true });
@@ -984,9 +1074,13 @@ export default function App() {
       const report = await collectAndSave(dir);
       setCollectReport(report);
     } catch (err) {
-      setLoadError(String(err));
+      pushToast({
+        level: "error",
+        title: "Collect and save failed",
+        message: String(err),
+      });
     }
-  }, []);
+  }, [pushToast]);
 
   // -------------------------------------------------------------------------
   // Close-request interception
@@ -1047,9 +1141,19 @@ export default function App() {
   // Misc
   // -------------------------------------------------------------------------
 
-  const handleLoadError = useCallback((_cueId: string, error: string) => {
-    setLoadError(error);
-  }, []);
+  const handleLoadError = useCallback((cueId: string, error: string) => {
+    const cue = findCueRecursive(useWorkspaceStore.getState().cues, cueId);
+    const cueLabel = cue?.name?.trim();
+    const message =
+      cueLabel && !error.includes(cueLabel)
+        ? `${cueLabel} — ${error}`
+        : error;
+    pushToast({
+      level: "error",
+      title: "Failed to load audio file",
+      message,
+    });
+  }, [pushToast]);
 
   useTauriEvents({ onLoadError: handleLoadError });
 
@@ -1237,59 +1341,73 @@ export default function App() {
       }}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Save failure toast */}
-      {saveError && (
+      {/* Unified bottom-center toast stack (save errors, load errors, drop warnings) */}
+      {(saveError || toasts.length > 0) && (
         <div
           style={{
             position: "fixed", bottom: 20, left: "50%", transform: "translateX(-50%)",
-            zIndex: 99999, background: "#7f1d1d", border: "1px solid #ef4444",
-            borderRadius: 8, padding: "10px 16px", maxWidth: 520,
-            display: "flex", alignItems: "flex-start", gap: 12,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.8)",
+            zIndex: 99999, display: "flex", flexDirection: "column", gap: 8,
+            alignItems: "center", maxWidth: 560, width: "max-content",
           }}
         >
-          <span style={{ color: "#fca5a5", fontSize: 13, flex: 1 }}>
-            <strong style={{ color: "#fecaca" }}>Save failed — the workspace was not written.</strong>
-            <br />
-            <span style={{ opacity: 0.85, fontFamily: "monospace", fontSize: 11 }}>{saveError}</span>
-          </span>
-          <button
-            onClick={() => setSaveError(null)}
-            style={{
-              background: "transparent", border: "none", color: "#fca5a5",
-              cursor: "pointer", fontSize: 16, padding: 0, lineHeight: 1, flexShrink: 0,
-            }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
+          {saveError && (
+            <div
+              style={{
+                background: "#7f1d1d", border: "1px solid #ef4444",
+                borderRadius: 8, padding: "10px 16px", maxWidth: 540, width: "100%",
+                display: "flex", alignItems: "flex-start", gap: 12,
+                boxShadow: "var(--wc-shadow-menu)",
+              }}
+            >
+              <span style={{ color: "#fca5a5", fontSize: 13, flex: 1 }}>
+                <strong style={{ color: "#fecaca" }}>Save failed — the workspace was not written.</strong>
+                <br />
+                <span style={{ opacity: 0.85, fontFamily: "monospace", fontSize: 11 }}>{saveError}</span>
+              </span>
+              <button
+                onClick={() => setSaveError(null)}
+                style={{
+                  background: "transparent", border: "none", color: "#fca5a5",
+                  cursor: "pointer", fontSize: 16, padding: 0, lineHeight: 1, flexShrink: 0,
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
 
-      {/* Audio file load error toast */}
-      {loadError && (
-        <div
-          style={{
-            position: "fixed", bottom: 20, left: "50%", transform: "translateX(-50%)",
-            zIndex: 99999, background: "#7f1d1d", border: "1px solid #ef4444",
-            borderRadius: 8, padding: "10px 16px", maxWidth: 520,
-            display: "flex", alignItems: "flex-start", gap: 12,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.8)",
-          }}
-        >
-          <span style={{ color: "#fca5a5", fontSize: 13, flex: 1 }}>
-            <strong style={{ color: "#fecaca" }}>Failed to load audio file.</strong>
-            <br />
-            <span style={{ opacity: 0.85, fontFamily: "monospace", fontSize: 11 }}>{loadError}</span>
-          </span>
-          <button
-            onClick={() => setLoadError(null)}
-            style={{
-              background: "transparent", border: "none", color: "#fca5a5",
-              cursor: "pointer", fontSize: 16, padding: 0, lineHeight: 1, flexShrink: 0,
-            }}
-          >
-            ✕
-          </button>
+          {toasts.map((toast) => {
+            const isWarn = toast.level === "warning";
+            return (
+              <div
+                key={toast.id}
+                style={{
+                  background: isWarn ? "#78350f" : "#7f1d1d",
+                  border: `1px solid ${isWarn ? "#f59e0b" : "#ef4444"}`,
+                  borderRadius: 8, padding: "10px 16px", maxWidth: 540, width: "100%",
+                  display: "flex", alignItems: "flex-start", gap: 12,
+                  boxShadow: "var(--wc-shadow-menu)",
+                }}
+              >
+                <span style={{ color: isWarn ? "#fde68a" : "#fca5a5", fontSize: 13, flex: 1 }}>
+                  <strong style={{ color: isWarn ? "#fef3c7" : "#fecaca" }}>{toast.title}</strong>
+                  <br />
+                  <span style={{ opacity: 0.9, fontFamily: "monospace", fontSize: 11, wordBreak: "break-word" }}>
+                    {toast.message}
+                  </span>
+                </span>
+                <button
+                  onClick={() => dismissToast(toast.id)}
+                  style={{
+                    background: "transparent", border: "none", color: isWarn ? "#fde68a" : "#fca5a5",
+                    cursor: "pointer", fontSize: 16, padding: 0, lineHeight: 1, flexShrink: 0,
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -1372,6 +1490,11 @@ export default function App() {
             { label: "Search Bar",     checked: showSearchBar,         onClick: handleToggleSearch, shortcut: "Ctrl+F" },
             { label: "Inspector",      checked: inspectorOpen,         onClick: () => setInspectorOpen((v) => !v) },
             { label: "Output Surface", checked: outputSurfaceVisible,  onClick: () => void handleToggleSurface() },
+            { label: "Theme: Light",      checked: currentTheme === "light",      onClick: () => handleSetTheme("light"), separatorBefore: true },
+            { label: "Theme: Light Gray", checked: currentTheme === "light_gray", onClick: () => handleSetTheme("light_gray") },
+            { label: "Theme: Dark",       checked: currentTheme === "dark",       onClick: () => handleSetTheme("dark") },
+            { label: "Theme: Navy",       checked: currentTheme === "navy",       onClick: () => handleSetTheme("navy") },
+            { label: "Theme: System",     checked: currentTheme === "system",     onClick: () => handleSetTheme("system") },
           ]}
         />
         <ActionMenu onDone={handleRefresh} />
@@ -1403,7 +1526,7 @@ export default function App() {
               style={{
                 flexShrink: 0, display: "flex", alignItems: "center", gap: 4,
                 background: "rgba(239,68,68,0.15)", border: "1px solid rgba(239,68,68,0.5)",
-                borderRadius: 5, color: "#ef4444", cursor: "pointer",
+                borderRadius: 5, color: "var(--wc-status-danger)", cursor: "pointer",
                 fontSize: 11, padding: "2px 8px",
               }}
             >
@@ -1411,6 +1534,76 @@ export default function App() {
             </button>
           )}
         </div>
+
+        {/* One-click theme cycle toggle */}
+        <button
+          data-testid="theme-toggle-btn"
+          data-theme-current={effectiveTheme}
+          onClick={() => handleSetTheme(nextCycleTheme)}
+          title={`Switch to ${THEME_NAMES[nextCycleTheme] ?? nextCycleTheme} theme`}
+          style={{
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+            borderRadius: 999,
+            cursor: "pointer",
+            fontSize: 11,
+            fontWeight: 600,
+            padding: "3px 10px",
+            border: "1px solid var(--wc-border-strong)",
+            background: "var(--wc-bg-app)",
+            color: "var(--wc-text)",
+          }}
+        >
+          {THEME_PILL_LABELS[effectiveTheme] ?? "🌙 Dark"}
+        </button>
+
+        {/* AI / MCP Showtime Lock toggle pill */}
+        <button
+          data-testid="mcp-showtime-toggle"
+          data-showtime-lock={String(!mcpConfig.enabled)}
+          onClick={() => {
+            const next: McpServerConfig = { ...mcpConfig, enabled: !mcpConfig.enabled };
+            setMcpConfigState(next);
+            void setMcpConfig(next).then(setMcpConfigState).catch(console.error);
+          }}
+          title={
+            mcpConfig.enabled
+              ? `AI / MCP Server active on 127.0.0.1:${mcpConfig.port} — click to engage Showtime Lock (disable mid-show AI changes)`
+              : "Showtime Lock active — external LLM/MCP edits and triggers are blocked. Click to re-enable AI / MCP."
+          }
+          style={{
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            borderRadius: 999,
+            cursor: "pointer",
+            fontSize: 11,
+            fontWeight: 600,
+            padding: "3px 10px",
+            border: mcpConfig.enabled
+              ? "1px solid rgba(34, 197, 94, 0.45)"
+              : "1px solid rgba(245, 158, 11, 0.55)",
+            background: mcpConfig.enabled
+              ? "rgba(34, 197, 94, 0.12)"
+              : "rgba(245, 158, 11, 0.16)",
+            color: mcpConfig.enabled ? "var(--wc-status-running)" : "var(--wc-status-warning)",
+          }}
+        >
+          <span
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              background: mcpConfig.enabled ? "var(--wc-status-running)" : "var(--wc-status-warning)",
+            }}
+          />
+          {mcpConfig.enabled
+            ? `AI / MCP: ON (:${mcpConfig.port})`
+            : "🔒 Showtime Lock (AI OFF)"}
+        </button>
 
         </div>{/* end Row 1 */}
 
@@ -1567,7 +1760,7 @@ export default function App() {
                 (() => {
                   const activeList = cueLists.find((l) => l.id === activeCueListId);
                   if (activeList?.mode === "cart") {
-                    return <CartView onRefresh={handleRefresh} />;
+                    return <CartView onRefresh={handleRefresh} onDropNotice={pushToast} />;
                   }
                   return (
                     <CueListView
@@ -1576,6 +1769,7 @@ export default function App() {
                         setInspectorOpen(true);
                       }}
                       onRefresh={handleRefresh}
+                      onDropNotice={pushToast}
                     />
                   );
                 })()
@@ -1590,7 +1784,7 @@ export default function App() {
                     void handleRefresh();
                     setInspectorReload((n) => n + 1);
                   }}
-                  reloadToken={editorReload}
+                  reloadToken={editorReload + cueDataRevision}
                 />
               )}
 
@@ -1603,7 +1797,7 @@ export default function App() {
                     void handleRefresh();
                     setInspectorReload((n) => n + 1);
                   }}
-                  reloadToken={editorReload}
+                  reloadToken={editorReload + cueDataRevision}
                 />
               )}
 
@@ -1650,7 +1844,7 @@ export default function App() {
                   onRefresh={handleRefresh}
                   onOpenEditor={(id) => setEditorCueId(id)}
                   onOpenCurveEditor={(id) => setCurveCueId(id)}
-                  reloadToken={inspectorReload}
+                  reloadToken={inspectorReload + cueDataRevision}
                   onCueSaved={() => setEditorReload((n) => n + 1)}
                 />
               </div>
@@ -1707,7 +1901,7 @@ function CommandToolbarButton({ onAdd, onDragStart }: {
           style={{
             position: "absolute", left: 0, top: "100%", marginTop: 4, zIndex: 9999,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
-            borderRadius: 6, boxShadow: "0 8px 24px rgba(0,0,0,0.6)", padding: 4, minWidth: 262,
+            borderRadius: 6, boxShadow: "var(--wc-shadow-menu)", padding: 4, minWidth: 262,
           }}
         >
           {COMMAND_CUE_TYPES.map(({ type, label, hint }) => (

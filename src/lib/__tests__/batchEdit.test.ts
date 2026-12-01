@@ -3,14 +3,17 @@ import { describe, expect, it } from "vitest";
 import {
   TARGETING_PRESETS,
   countSupporting,
+  expandOutputPatchTargets,
+  isOutputPatchRoutable,
   loopCountFor,
   patchFor,
   planBatch,
   playCountOf,
   sharedValue,
+  summarizeSelectionPatch,
   type CueJson,
 } from "../batchEdit";
-import { PLAY_COUNT_INFINITE } from "../types";
+import { PLAY_COUNT_INFINITE, type CueSummary, type CueType } from "../types";
 
 const base = { color: "none", continue_mode: "do_not_continue", is_disabled: false, pre_wait_ms: 0, post_wait_ms: 0 };
 
@@ -136,5 +139,154 @@ describe("TARGETING_PRESETS", () => {
   it("offers Devamp only for cues with slices", () => {
     expect(labelsFor([image])).not.toContain("Devamp");
     expect(labelsFor([audio])).toContain("Devamp");
+  });
+});
+
+function makeSummary(
+  id: string,
+  cue_type: CueType,
+  extra: Partial<CueSummary> = {},
+): CueSummary {
+  return {
+    id,
+    cue_type,
+    name: id,
+    number: null,
+    notes: "",
+    state: "standby",
+    continue_mode: "do_not_continue",
+    color: "none",
+    pre_wait_ms: 0,
+    post_wait_ms: 0,
+    duration_ms: null,
+    file_path: null,
+    is_loading: false,
+    is_disabled: false,
+    is_broken: false,
+    is_warning: false,
+    seekable: false,
+    file_duration_ms: null,
+    ...extra,
+  };
+}
+
+describe("isOutputPatchRoutable", () => {
+  it("returns true for audio, video, mic, and timecode cues", () => {
+    for (const cue_type of ["audio", "video", "mic", "timecode"] as CueType[]) {
+      expect(isOutputPatchRoutable({ cue_type })).toBe(true);
+    }
+  });
+
+  it("returns false for non-routable cue types", () => {
+    for (const cue_type of [
+      "group",
+      "memo",
+      "wait",
+      "fade",
+      "stop",
+      "image",
+      "light",
+      "osc",
+      "midi",
+      "midi_file",
+      "text",
+      "camera",
+      "script",
+      "devamp",
+      "start",
+    ] as CueType[]) {
+      expect(isOutputPatchRoutable({ cue_type })).toBe(false);
+    }
+  });
+});
+
+describe("expandOutputPatchTargets", () => {
+  const tree: CueSummary[] = [
+    makeSummary("a1", "audio", { output_patch_id: "p1" }),
+    makeSummary("m1", "memo"),
+    makeSummary("v1", "video", { output_patch_id: null }),
+    makeSummary("g1", "group", {
+      children: [
+        makeSummary("ga1", "audio", { output_patch_id: "p1" }),
+        makeSummary("gm1", "wait"),
+        makeSummary("g2", "group", {
+          children: [
+            makeSummary("g2_mic", "mic", { output_patch_id: "p2" }),
+            makeSummary("g2_tc", "timecode"),
+            makeSummary("g2_fade", "fade"),
+          ],
+        }),
+      ],
+    }),
+    makeSummary("a2", "audio"),
+  ];
+
+  it("returns empty array for empty or non-routable selections", () => {
+    expect(expandOutputPatchTargets([], tree)).toEqual([]);
+    expect(expandOutputPatchTargets(["m1", "unknown"], tree)).toEqual([]);
+  });
+
+  it("filters flat mixed selections to routable cues in tree order", () => {
+    const result = expandOutputPatchTargets(["a2", "m1", "v1", "a1"], tree);
+    expect(result.map((c) => c.id)).toEqual(["a1", "v1", "a2"]);
+  });
+
+  it("recursively expands routable descendants of a selected group", () => {
+    const result = expandOutputPatchTargets(["g1"], tree);
+    expect(result.map((c) => c.id)).toEqual(["ga1", "g2_mic", "g2_tc"]);
+  });
+
+  it("selects only the targeted child when its parent group is not selected", () => {
+    const result = expandOutputPatchTargets(["g2_mic"], tree);
+    expect(result.map((c) => c.id)).toEqual(["g2_mic"]);
+  });
+
+  it("deduplicates when both a group and its descendants are selected, preserving tree order", () => {
+    const result = expandOutputPatchTargets(["g2_tc", "g1", "ga1", "g2", "a1"], tree);
+    expect(result.map((c) => c.id)).toEqual(["a1", "ga1", "g2_mic", "g2_tc"]);
+  });
+});
+
+describe("summarizeSelectionPatch", () => {
+  it("returns empty when there are no targets", () => {
+    expect(summarizeSelectionPatch([], "default-patch")).toEqual({ kind: "empty" });
+  });
+
+  it("returns uniform null when all targets use workspace default (null or undefined)", () => {
+    const targets = [
+      makeSummary("a1", "audio", { output_patch_id: null }),
+      makeSummary("v1", "video"),
+    ];
+    expect(summarizeSelectionPatch(targets, "default-patch")).toEqual({
+      kind: "uniform",
+      patchId: null,
+    });
+  });
+
+  it("returns uniform explicit patch when all targets share the same patch ID", () => {
+    const targets = [
+      makeSummary("a1", "audio", { output_patch_id: "patch-a" }),
+      makeSummary("m1", "mic", { output_patch_id: "patch-a" }),
+    ];
+    expect(summarizeSelectionPatch(targets, "default-patch")).toEqual({
+      kind: "uniform",
+      patchId: "patch-a",
+    });
+  });
+
+  it("returns mixed when targets have different explicit patches", () => {
+    const targets = [
+      makeSummary("a1", "audio", { output_patch_id: "patch-a" }),
+      makeSummary("a2", "audio", { output_patch_id: "patch-b" }),
+    ];
+    expect(summarizeSelectionPatch(targets, "default-patch")).toEqual({ kind: "mixed" });
+  });
+
+  it("returns mixed when mixing default (null) with an explicit patch, even if it matches defaultPatchId", () => {
+    const targets = [
+      makeSummary("a1", "audio", { output_patch_id: null }),
+      makeSummary("a2", "audio", { output_patch_id: "default-patch" }),
+    ];
+    expect(summarizeSelectionPatch(targets, "default-patch")).toEqual({ kind: "mixed" });
   });
 });

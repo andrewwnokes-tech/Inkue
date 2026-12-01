@@ -1,12 +1,12 @@
 [package]
 name = "inkue"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "Professional, cross-platform show-control application for live events"
 authors = ["Inkue contributors"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/FonograF/Inkue"
-homepage = "https://github.com/FonograF/Inkue"
+repository = "https://github.com/andrewwnokes-tech/Inkue"
+homepage = "https://github.com/andrewwnokes-tech/Inkue"
 readme = "../README.md"
 
 [lib]

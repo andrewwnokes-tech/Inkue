@@ -143,13 +143,13 @@ function MessageRow({
       {/* Row 2: actions + test result */}
       <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
         <button
-          style={{ ...btnStyle, color: "#67e8f9", flex: 1 }}
+          style={{ ...btnStyle, color: "var(--wc-status-armed)", flex: 1 }}
           onClick={handleTest}
           title="Send this message immediately to test connectivity"
         >
           ▶ Test send
         </button>
-        <button style={{ ...btnStyle, color: "#ef4444" }} onClick={onRemove}>Remove</button>
+        <button style={{ ...btnStyle, color: "var(--wc-status-danger)" }} onClick={onRemove}>Remove</button>
       </div>
 
       {testResult && (
@@ -159,8 +159,8 @@ function MessageRow({
           marginBottom: 4,
           padding: "3px 6px",
           borderRadius: 4,
-          background: testResult.startsWith("OK") ? "#052e16" : "#450a0a",
-          color: testResult.startsWith("OK") ? "#4ade80" : "#f87171",
+          background: testResult.startsWith("OK") ? "var(--wc-badge-ok-bg)" : "var(--wc-badge-err-bg)",
+          color: testResult.startsWith("OK") ? "var(--wc-badge-ok-text)" : "var(--wc-badge-err-text)",
           wordBreak: "break-all",
         }}>
           {testResult}

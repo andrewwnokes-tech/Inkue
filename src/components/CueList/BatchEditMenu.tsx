@@ -2,7 +2,7 @@
 // `BatchEdit`; a section shows up only when some selected cue has the setting,
 // with an "n/total" hint when only part of the selection does.
 
-import type { ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import type { BatchEdit, BatchEditKind, CueJson } from "../../lib/batchEdit";
 import {
@@ -13,9 +13,9 @@ import {
   playCountOf,
   sharedValue,
 } from "../../lib/batchEdit";
-import type { ContinueMode, OutputPatch, VideoOutputInfo } from "../../lib/types";
+import { NAMED_CUE_COLORS, resolveCueColorHex } from "../../lib/cueColors";
+import type { ContinueMode, CueColor, OutputPatch, VideoOutputInfo } from "../../lib/types";
 import { PLAY_COUNT_INFINITE } from "../../lib/types";
-import { COLOR_OPTIONS } from "../Inspector/ColorPicker";
 import { BLEND_MODES } from "../Inspector/LayerTab";
 import type { BatchValuePrompt } from "./BatchValueDialog";
 import { CtxItem, CtxSeparator, CtxSubmenu } from "./ContextMenuParts";
@@ -66,7 +66,7 @@ export function BatchEditMenu({ cues, openLeft, outputPatches, videoOutputs, onA
   return (
     <>
       <CtxSubmenu label="Color" openLeft={openLeft}>
-        {COLOR_OPTIONS.map((option) => (
+        {NAMED_CUE_COLORS.map((option) => (
           <CtxItem
             key={option.value}
             label={option.label}
@@ -75,6 +75,11 @@ export function BatchEditMenu({ cues, openLeft, outputPatches, videoOutputs, onA
             onClick={() => onApply({ kind: "color", color: option.value })}
           />
         ))}
+        <CtxSeparator />
+        <BatchCustomColorRow
+          currentColor={typeof color === "string" ? color : undefined}
+          onPick={(hex) => onApply({ kind: "color", color: hex })}
+        />
       </CtxSubmenu>
 
       <CtxSubmenu label="Continue" openLeft={openLeft}>
@@ -255,4 +260,105 @@ function enableLabel(verb: string, count: number): string {
 
 function scaleOrUndefined(value: number | undefined, factor: number): number | undefined {
   return value === undefined ? undefined : value * factor;
+}
+
+function BatchCustomColorRow({
+  currentColor,
+  onPick,
+}: {
+  currentColor?: string;
+  onPick: (color: CueColor) => void;
+}) {
+  const isPreset = currentColor
+    ? NAMED_CUE_COLORS.some((c) => c.value === currentColor)
+    : false;
+  const resolved = currentColor ? resolveCueColorHex(currentColor) : null;
+  const isCustom = !isPreset && resolved !== null;
+
+  const [draftHex, setDraftHex] = useState<string>(resolved ?? "#3b82f6");
+  const [dirty, setDirty] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const committedRef = useRef(false);
+
+  function commit(hex: string) {
+    if (committedRef.current) return;
+    committedRef.current = true;
+    onPick(hex as CueColor);
+  }
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        width: "100%",
+        padding: "5px 12px 5px 10px",
+        background: hovered ? "var(--wc-bg-hover)" : "transparent",
+        color: "var(--wc-text)",
+        fontSize: 13,
+        whiteSpace: "nowrap",
+      }}
+    >
+      <span style={{ width: 12, flexShrink: 0, color: "var(--wc-accent)", fontSize: 11 }}>
+        {isCustom ? "✓" : ""}
+      </span>
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flex: 1,
+          cursor: "pointer",
+        }}
+      >
+        <input
+          type="color"
+          aria-label="Custom color"
+          value={draftHex}
+          onChange={(e) => {
+            committedRef.current = false;
+            setDraftHex(e.target.value.toLowerCase());
+            setDirty(true);
+          }}
+          onBlur={() => {
+            if (dirty) commit(draftHex);
+          }}
+          style={{
+            width: 14,
+            height: 14,
+            padding: 0,
+            border: "1px solid var(--wc-border-strong)",
+            borderRadius: 2,
+            background: "transparent",
+            cursor: "pointer",
+            flexShrink: 0,
+          }}
+        />
+        <span>Custom…</span>
+      </label>
+      {dirty && (
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => commit(draftHex)}
+          style={{
+            padding: "1px 6px",
+            borderRadius: 3,
+            border: "1px solid var(--wc-border-strong)",
+            background: "var(--wc-accent)",
+            color: "var(--wc-accent-fg)",
+            fontSize: 11,
+            fontWeight: 600,
+            cursor: "pointer",
+            flexShrink: 0,
+          }}
+        >
+          Apply
+        </button>
+      )}
+    </div>
+  );
 }

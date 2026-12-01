@@ -4,12 +4,19 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { emit } from "@tauri-apps/api/event";
-import type { AppPreferences, AudioPreferences, CueColorStyle, DeviceInfo, DisplayPreferences, GeneralPreferences, MachineAudioConfig, OscReceiveConfig, ScreenInfo, TimerPosition, VideoOutputInfo } from "../../lib/types";
+import { emit, listen } from "@tauri-apps/api/event";
+import type { AppPreferences, AudioPreferences, CueColorStyle, DeviceInfo, DisplayPreferences, GeneralPreferences, MachineAudioConfig, OscReceiveConfig, ScreenInfo, ThemePreference, TimerPosition, VideoOutputInfo } from "../../lib/types";
 import { DEFAULT_DISPLAY_PREFS, DEFAULT_MACHINE_AUDIO_CONFIG, MAIN_OUTPUT_ID } from "../../lib/types";
 import { CurveSelect } from "../common/CurveSelect";
 import { Select } from "../common/Select";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
+import {
+  DEFAULT_CUE_COLOR_OPACITY,
+  cueRowTextColors,
+  cueRowTintRgba,
+  resolveCueColorHex,
+  useIsLightTheme,
+} from "../../lib/cueColors";
 import {
   getAsioOutputPairs,
   getAvailableBackends,
@@ -306,7 +313,7 @@ function AudioContent({
 
         {!isShared && (
           <Row label="Estimated Latency">
-            <span style={{ fontSize: 12, color: "#22c55e", fontFamily: "monospace" }}>
+            <span style={{ fontSize: 12, color: "var(--wc-status-running)", fontFamily: "monospace" }}>
               {latencyMs} ms
             </span>
           </Row>
@@ -766,12 +773,30 @@ const CUE_COLOR_STYLES: { value: CueColorStyle; label: string }[] = [
   { value: "full_row", label: "Full row"                 },
 ];
 
+const PREVIEW_ROWS: { number: string; name: string; color: string; time: string }[] = [
+  { number: "1", name: "Intro Music",  color: "blue",   time: "03:15.0" },
+  { number: "2", name: "Title Video",  color: "purple", time: "00:45.0" },
+  { number: "3", name: "Stage Hold",   color: "yellow", time: "01:00.0" },
+  { number: "4", name: "Blackout",     color: "red",    time: "00:05.0" },
+];
+
+type PersonalizationThemeDraft = Pick<
+  DisplayPreferences,
+  "theme" | "cue_color_style" | "cue_color_opacity"
+>;
+
 function PersonalizationContent({
   theme, onThemeChange,
 }: {
-  theme: Pick<DisplayPreferences, "theme" | "cue_color_style">;
-  onThemeChange: (t: Pick<DisplayPreferences, "theme" | "cue_color_style">) => void;
+  theme: PersonalizationThemeDraft;
+  onThemeChange: (t: PersonalizationThemeDraft) => void;
 }) {
+  const isLightTheme = useIsLightTheme();
+  const isFullRow = theme.cue_color_style === "full_row";
+  const opacity = theme.cue_color_opacity ?? DEFAULT_CUE_COLOR_OPACITY;
+  const opacityPct = Math.round(opacity * 100);
+  const defaultPct = Math.round(DEFAULT_CUE_COLOR_OPACITY * 100);
+
   return (
     <>
       <Section title="Cue Appearance">
@@ -786,6 +811,137 @@ function PersonalizationContent({
             ))}
           </Select>
         </Row>
+        <Row label="Row Colour Opacity">
+          <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, opacity: isFullRow ? 1 : 0.45 }}>
+            <input
+              type="range"
+              aria-label="Row Colour Opacity"
+              min={0}
+              max={100}
+              step={1}
+              disabled={!isFullRow}
+              value={opacityPct}
+              style={{ flex: 1, cursor: isFullRow ? "pointer" : "not-allowed" }}
+              onChange={(e) =>
+                onThemeChange({ ...theme, cue_color_opacity: Number(e.target.value) / 100 })
+              }
+            />
+            <span
+              style={{
+                width: 40,
+                textAlign: "right",
+                fontFamily: "monospace",
+                fontSize: 12,
+                color: "var(--wc-text-secondary)",
+              }}
+            >
+              {opacityPct}%
+            </span>
+            {opacityPct !== defaultPct && (
+              <button
+                type="button"
+                disabled={!isFullRow}
+                style={{ ...btnStyle, cursor: isFullRow ? "pointer" : "not-allowed" }}
+                onClick={() =>
+                  onThemeChange({ ...theme, cue_color_opacity: DEFAULT_CUE_COLOR_OPACITY })
+                }
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </Row>
+        {!isFullRow && (
+          <Row label="">
+            <span style={{ fontSize: 11, color: "var(--wc-text-faint)" }}>
+              Applies in Full row mode
+            </span>
+          </Row>
+        )}
+        <Row label="Preview">
+          <div
+            style={{
+              flex: 1,
+              background: "var(--wc-bg-app)",
+              border: "1px solid var(--wc-border-strong)",
+              borderRadius: 5,
+              overflow: "hidden",
+            }}
+          >
+            {PREVIEW_ROWS.map((row, idx) => {
+              const accent = resolveCueColorHex(row.color) ?? "transparent";
+              const tint = isFullRow
+                ? cueRowTintRgba(row.color, { isLight: isLightTheme, opacity })
+                : null;
+              const textColors = tint
+                ? cueRowTextColors(row.color, { isLight: isLightTheme, opacity })
+                : null;
+              return (
+                <div
+                  key={row.number}
+                  style={{
+                    position: "relative",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    height: 24,
+                    padding: "0 10px 0 12px",
+                    fontSize: 12,
+                    borderBottom:
+                      idx < PREVIEW_ROWS.length - 1 ? "1px solid var(--wc-border)" : "none",
+                    color: textColors?.primary ?? "var(--wc-text)",
+                  }}
+                >
+                  {tint && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        background: tint,
+                        pointerEvents: "none",
+                      }}
+                    />
+                  )}
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: 4,
+                      background: accent,
+                      pointerEvents: "none",
+                    }}
+                  />
+                  <span
+                    style={{
+                      position: "relative",
+                      fontFamily: "monospace",
+                      fontSize: 11,
+                      color: textColors?.secondary ?? (tint ? "var(--wc-text-on-tint-secondary)" : "var(--wc-text-secondary)"),
+                      width: 14,
+                    }}
+                  >
+                    {row.number}
+                  </span>
+                  <span style={{ position: "relative", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {row.name}
+                  </span>
+                  <span
+                    style={{
+                      position: "relative",
+                      fontFamily: "monospace",
+                      fontSize: 11,
+                      color: textColors?.secondary ?? (tint ? "var(--wc-text-on-tint-secondary)" : "var(--wc-text-secondary)"),
+                    }}
+                  >
+                    {row.time}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </Row>
       </Section>
 
       <Section title="Appearance">
@@ -797,7 +953,8 @@ function PersonalizationContent({
           >
             <option value="dark">Dark</option>
             <option value="navy">Navy</option>
-            <option value="light">Light (Warm Cream)</option>
+            <option value="light_gray">Light Gray</option>
+            <option value="light">Light</option>
             <option value="system">System (follow OS)</option>
           </Select>
         </Row>
@@ -951,6 +1108,21 @@ interface Props {
 const MODAL_W = 740;
 const MODAL_H = 520;
 
+function applyThemeAttr(t: ThemePreference | undefined): (() => void) | undefined {
+  const root = document.documentElement;
+  const effective = t ?? "system";
+  if (effective === "system") {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = (dark: boolean) => root.setAttribute("data-theme", dark ? "dark" : "light");
+    apply(mq.matches);
+    const h = (e: MediaQueryListEvent) => apply(e.matches);
+    mq.addEventListener("change", h);
+    return () => mq.removeEventListener("change", h);
+  }
+  root.setAttribute("data-theme", effective);
+  return undefined;
+}
+
 export function PreferencesModal({ onClose, standalone = false }: Props) {
   const { setGeneralPrefs, setDisplayPrefs } = useWorkspaceStore();
   const [category, setCategory] = useState<Category>("audio");
@@ -1056,32 +1228,60 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
 
   useEffect(() => { loadInitial(); }, [loadInitial]);
 
-  // In standalone mode: apply theme preview to this window's document as the
-  // user changes the theme selector so the preferences panel itself repaints.
+  const committedThemeRef = useRef<ThemePreference>(theme.theme);
+  useEffect(() => {
+    committedThemeRef.current = theme.theme;
+  }, [theme.theme]);
+
+  // Apply live theme preview in both standalone and non-standalone modes
+  // once initial preferences have loaded.
+  useEffect(() => {
+    if (draft === null) return;
+    return applyThemeAttr(draftTheme.theme);
+  }, [draft, draftTheme.theme]);
+
+  // Live-sync theme, cue colour style, and opacity previews to the main window.
+  useEffect(() => {
+    if (!standalone || draft === null) return;
+    void emit("display-prefs-preview", {
+      theme: draftTheme.theme,
+      cue_color_style: draftTheme.cue_color_style,
+      cue_color_opacity: draftTheme.cue_color_opacity,
+    }).catch(console.error);
+  }, [standalone, draft, draftTheme.theme, draftTheme.cue_color_style, draftTheme.cue_color_opacity]);
+
+  // In standalone mode, reflect theme changes made from the main window.
   useEffect(() => {
     if (!standalone) return;
-    const root = document.documentElement;
-    const t = draftTheme.theme ?? "system";
-    if (t === "system") {
-      const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const apply = (dark: boolean) => root.setAttribute("data-theme", dark ? "dark" : "light");
-      apply(mq.matches);
-      const h = (e: MediaQueryListEvent) => apply(e.matches);
-      mq.addEventListener("change", h);
-      return () => mq.removeEventListener("change", h);
-    } else {
-      root.setAttribute("data-theme", t);
-    }
-  }, [standalone, draftTheme.theme]);
+    const unlisten = listen("preferences-applied", () => {
+      void getPreferences()
+        .then((p) => {
+          const t = { ...DEFAULT_DISPLAY_PREFS, ...p.display };
+          setTheme(t);
+          setDraftTheme(t);
+          setPrefs((prev) => (prev ? { ...prev, display: p.display } : prev));
+          setDraft((prev) => (prev ? { ...prev, display: p.display } : prev));
+        })
+        .catch(console.error);
+    });
+    return () => {
+      void unlisten.then((u) => u()).catch(console.error);
+    };
+  }, [standalone]);
+
+  const handleCancelRef = useRef<() => void>(() => {});
 
   // Escape closes without applying
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopImmediatePropagation(); onClose(); }
+      if (e.key === "Escape") {
+        e.stopImmediatePropagation();
+        handleCancelRef.current();
+      }
     };
     window.addEventListener("keydown", handler, { capture: true });
     return () => window.removeEventListener("keydown", handler, { capture: true });
-  }, [onClose]);
+  }, []);
 
   // Drag handlers registered on document to track mouse outside the element
   useEffect(() => {
@@ -1208,8 +1408,13 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
     setDraftTimerMargin(timerMargin);
     setDraftTimerFloating(timerFloating);
     setDraftTheme(theme);
+    applyThemeAttr(theme.theme);
+    if (standalone) {
+      void emit("display-prefs-preview", null).catch(console.error);
+    }
     onClose();
   };
+  handleCancelRef.current = handleCancel;
 
   const modalStyle: React.CSSProperties = standalone
     ? { position: "fixed", inset: 0, background: "var(--wc-bg-app)", display: "flex", flexDirection: "column", overflow: "hidden" }
@@ -1221,7 +1426,7 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
         background: "var(--wc-bg-app)",
         border: "1px solid var(--wc-border-strong)",
         borderRadius: 8,
-        boxShadow: "0 24px 64px rgba(0,0,0,0.8)",
+        boxShadow: "var(--wc-shadow-modal)",
         display: "flex", flexDirection: "column",
         overflow: "hidden",
       };
@@ -1230,7 +1435,7 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
     <>
       {!standalone && (
         <div
-          style={{ position: "fixed", inset: 0, zIndex: 49999, background: "rgba(0,0,0,0.45)" }}
+          style={{ position: "fixed", inset: 0, zIndex: 49999, background: "var(--wc-backdrop)" }}
           onClick={handleCancel}
         />
       )}
@@ -1391,7 +1596,7 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
           )}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8, padding: "8px 16px" }}>
             {justApplied && (
-              <span style={{ fontSize: 11, color: "#4ade80", marginRight: 4 }}>
+              <span style={{ fontSize: 11, color: "var(--wc-status-running)", marginRight: 4 }}>
                 ✓ Applied
               </span>
             )}

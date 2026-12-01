@@ -153,7 +153,7 @@ pub const MATRIX_OUTPUTS: usize = 16;
 /// When a voice carries one, it **replaces** pan and the `out_l`/`out_r` pair —
 /// those are the stereo special case of exactly this. Voice gain, patch gain
 /// and fades still apply on top, so a Fade Cue keeps working unchanged.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct LevelMatrix {
     /// Linear gain per `[input][output]`.
     pub gains: [[f32; MATRIX_OUTPUTS]; MATRIX_INPUTS],
@@ -203,6 +203,31 @@ impl LevelMatrix {
             }
         }
     }
+
+    /// Compute the 32-bit crosspoint activity bitmask (`bit (input * 16 + output)`
+    /// is `1` iff `gains[input][output] != 0.0`).
+    pub fn active_mask(&self) -> u32 {
+        let mut mask = 0_u32;
+        for (input, row) in self.gains.iter().enumerate() {
+            for (output, &g) in row.iter().enumerate() {
+                if g != 0.0 {
+                    mask |= 1_u32 << (input * MATRIX_OUTPUTS + output);
+                }
+            }
+        }
+        mask
+    }
+
+    /// Highest active 0-based output channel index from a 32-bit crosspoint
+    /// activity bitmask (`None` when all crosspoints are `0.0`).
+    pub fn highest_output_from_mask(mask: u32) -> Option<usize> {
+        let active_outputs = ((mask & 0xFFFF) | (mask >> 16)) as u16;
+        if active_outputs == 0 {
+            None
+        } else {
+            Some(15 - active_outputs.leading_zeros() as usize)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +255,14 @@ pub struct VoiceInner {
     pub pan_bits: AtomicU32,
     /// Remaining loop repetitions.  `0` = play once.  `u32::MAX` = infinite.
     pub loops_remaining: AtomicU32,
+    /// Number of loop wraps completed so far by this voice.
+    pub loops_completed: AtomicU32,
+    /// Start frame of the trimmed clip window (`0` = start of file).
+    /// Loop wraps jump back to `start_frame` rather than frame 0.
+    pub start_frame: AtomicU64,
+    /// Atomic mirror of `end_frame` (`u64::MAX` = end of file) for lock-free
+    /// non-RT timing reads and live trim updates.
+    pub end_frame_atomic: AtomicU64,
     /// Playback rate multiplier (f32 bits).  1.0 = normal speed.
     /// Written once before play_voice(); read by the RT callback.
     pub rate_bits: AtomicU32,
@@ -287,6 +320,16 @@ impl VoiceInner {
     }
     pub fn set_patch_gain(&self, g: f32) {
         self.patch_gain_bits.store(f32::to_bits(g), Ordering::Relaxed);
+    }
+    pub fn start_frame(&self) -> u64 {
+        self.start_frame.load(Ordering::Relaxed)
+    }
+    pub fn set_start_frame(&self, frame: u64) {
+        self.start_frame.store(frame, Ordering::Relaxed);
+    }
+    pub fn set_end_frame_atomic(&self, frame: Option<u64>) {
+        self.end_frame_atomic
+            .store(frame.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 }
 
@@ -371,8 +414,25 @@ pub struct Voice {
     /// Current read position in frames (atomic).
     pub frame_pos: AtomicU64,
 
+    /// Sub-frame fractional phase in `[0.0, 1.0)` stored as `f64::to_bits`.
+    /// Preserved across audio callback boundaries to avoid per-block truncation drift.
+    pub subframe_bits: AtomicU64,
+
     /// [`VoiceState`] encoded as u8.
     pub state: AtomicU8,
+
+    /// Whether this voice uses a [`LevelMatrix`] (atomic mirror for non-RT
+    /// health-alert scoping without dereferencing `inner.level_matrix`).
+    pub uses_matrix: AtomicBool,
+
+    /// Whether this voice's routed channels exceeded the target stream's
+    /// channel count (for scoped health-alert retention).
+    pub out_of_bounds: AtomicBool,
+
+    /// Atomic 32-bit crosspoint activity bitmask (`bit (input * 16 + output)`
+    /// is `1` iff `gains[input][output] != 0.0`) so live crosspoint edits can
+    /// track active channel bounds without reading `inner.level_matrix`.
+    pub matrix_active_mask: AtomicU32,
 
     /// Interior-mutable fields modified from the RT callback.
     pub inner: Arc<VoiceInner>,
@@ -418,11 +478,18 @@ impl Voice {
             channels,
             sample_rate,
             frame_pos: AtomicU64::new(0),
+            subframe_bits: AtomicU64::new(0),
             state: AtomicU8::new(VoiceState::Idle as u8),
+            uses_matrix: AtomicBool::new(false),
+            out_of_bounds: AtomicBool::new(false),
+            matrix_active_mask: AtomicU32::new(0),
             inner: Arc::new(VoiceInner {
                 gain_bits: AtomicU32::new(f32::to_bits(gain)),
                 pan_bits: AtomicU32::new(f32::to_bits(pan)),
                 loops_remaining: AtomicU32::new(0),
+                loops_completed: AtomicU32::new(0),
+                start_frame: AtomicU64::new(0),
+                end_frame_atomic: AtomicU64::new(u64::MAX),
                 rate_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 patch_gain_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 fade: UnsafeCell::new(None),
@@ -451,11 +518,18 @@ impl Voice {
             channels: 2,
             sample_rate,
             frame_pos: AtomicU64::new(0),
+            subframe_bits: AtomicU64::new(0),
             state: AtomicU8::new(VoiceState::Idle as u8),
+            uses_matrix: AtomicBool::new(false),
+            out_of_bounds: AtomicBool::new(false),
+            matrix_active_mask: AtomicU32::new(0),
             inner: Arc::new(VoiceInner {
                 gain_bits: AtomicU32::new(f32::to_bits(gain)),
                 pan_bits: AtomicU32::new(f32::to_bits(pan)),
                 loops_remaining: AtomicU32::new(0),
+                loops_completed: AtomicU32::new(0),
+                start_frame: AtomicU64::new(0),
+                end_frame_atomic: AtomicU64::new(u64::MAX),
                 rate_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 patch_gain_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 fade: UnsafeCell::new(None),
@@ -481,6 +555,30 @@ impl Voice {
     /// Current frame position.
     pub fn current_frame(&self) -> u64 {
         self.frame_pos.load(Ordering::Relaxed)
+    }
+
+    /// Load full fractional frame position (`frame_pos + subframe`).
+    pub fn fractional_frame(&self) -> f64 {
+        let whole = self.frame_pos.load(Ordering::Relaxed) as f64;
+        let frac = f64::from_bits(self.subframe_bits.load(Ordering::Relaxed));
+        if frac.is_finite() && (0.0..1.0).contains(&frac) {
+            whole + frac
+        } else {
+            whole
+        }
+    }
+
+    /// Store integer floor into `frame_pos` and fractional remainder `[0.0, 1.0)`
+    /// into `subframe_bits`.
+    pub fn store_fractional_frame(&self, pos: f64) {
+        let clamped = if pos.is_finite() && pos > 0.0 { pos } else { 0.0 };
+        let whole = clamped.floor() as u64;
+        let mut frac = clamped - whole as f64;
+        if !frac.is_finite() || !(0.0..1.0).contains(&frac) {
+            frac = 0.0;
+        }
+        self.frame_pos.store(whole, Ordering::Relaxed);
+        self.subframe_bits.store(frac.to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_playing(&self) {

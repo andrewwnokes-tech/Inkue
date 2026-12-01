@@ -6,7 +6,8 @@ import type { CueId } from "../lib/types";
 export interface CueTiming {
   elapsed_ms: number;
   action_elapsed_ms: number;
-  remaining_ms: number;
+  remaining_ms: number | null;
+  media_pos_ms?: number | null;
 }
 
 interface TimingState {

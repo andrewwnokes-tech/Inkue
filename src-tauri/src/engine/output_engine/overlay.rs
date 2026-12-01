@@ -159,6 +159,12 @@ impl Output {
 
     /// Show `text` as the on-output timer; an empty string hides it.
     pub(super) fn set_timer_text(&self, text: &str) {
+        if let Ok(mut last) = self.last_timer_text.lock() {
+            if last.as_str() == text {
+                return;
+            }
+            *last = text.to_owned();
+        }
         // The OSD only renders over a decoded surface (see `ensure_overlay_surface`),
         // and the overlay is only composited while flagged active.
         if text.is_empty() {

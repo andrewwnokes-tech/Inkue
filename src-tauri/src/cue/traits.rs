@@ -334,6 +334,27 @@ pub trait Cue: Send {
         self.duration()
     }
 
+    /// Duration of one trimmed playback pass (with `start_time` / `end_time`
+    /// and playback `rate` applied, but without the `loop_count` multiplier).
+    /// Used by loop progress bars and countdowns when a track is trimmed.
+    fn clip_duration(&self) -> Option<Duration> {
+        self.file_duration()
+    }
+
+    /// Start offset into the underlying media file (trim-in point).
+    /// Returns `None` when unset or for cue types without clip trimming.
+    fn start_time(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Optional custom standby playhead offset within `[start_time, end_time)`.
+    /// When set on an Audio cue, GO starts playback here while loop wraps
+    /// still return to [`start_time`](Self::start_time).  Returns `None` when
+    /// unset or unsupported.
+    fn playhead_time(&self) -> Option<Duration> {
+        None
+    }
+
     /// Return a cheap clone of the pre-decoded audio data already in memory,
     /// or `None` if the cue has not been decoded yet.
     ///

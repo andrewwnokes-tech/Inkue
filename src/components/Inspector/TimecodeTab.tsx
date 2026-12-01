@@ -1,10 +1,13 @@
 // Inspector tab for Timecode cues.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { TimecodeCueData, TcRate } from "../../lib/types";
-import { listMidiOutputPorts, getOutputPatches } from "../../lib/commands";
-import type { OutputPatch } from "../../lib/types";
+import { expandOutputPatchTargets, summarizeSelectionPatch } from "../../lib/batchEdit";
+import { listMidiOutputPorts } from "../../lib/commands";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { Select } from "../common/Select";
+
+const MIXED_PATCH_VALUE = "__mixed__";
 
 interface Props {
   cue: TimecodeCueData;
@@ -35,12 +38,28 @@ const TC_RATE_LABELS: Record<TcRate, string> = {
 
 export function TimecodeTab({ cue, onSave }: Props) {
   const [midiPorts, setMidiPorts] = useState<string[]>([]);
-  const [outputPatches, setOutputPatches] = useState<OutputPatch[]>([]);
+  const outputPatches = useWorkspaceStore((s) => s.outputPatches);
+  const defaultOutputPatchId = useWorkspaceStore((s) => s.defaultOutputPatchId);
+  const refreshOutputPatches = useWorkspaceStore((s) => s.refreshOutputPatches);
+  const cues = useWorkspaceStore((s) => s.cues);
+  const selectedCueIds = useWorkspaceStore((s) => s.selectedCueIds);
+
+  const patchTargets = useMemo(
+    () => (selectedCueIds.length > 1 ? expandOutputPatchTargets(selectedCueIds, cues) : []),
+    [selectedCueIds, cues],
+  );
+  const patchSummary = useMemo(
+    () => summarizeSelectionPatch(patchTargets, defaultOutputPatchId),
+    [patchTargets, defaultOutputPatchId],
+  );
+  const isMultiPatch = selectedCueIds.length > 1 && patchTargets.length > 1;
 
   useEffect(() => {
     listMidiOutputPorts().then(setMidiPorts).catch(console.error);
-    getOutputPatches().then(setOutputPatches).catch(console.error);
-  }, []);
+    if (useWorkspaceStore.getState().outputPatches.length === 0) {
+      void refreshOutputPatches();
+    }
+  }, [refreshOutputPatches]);
 
   const isMtc = cue.tc_type === "mtc";
 
@@ -104,12 +123,25 @@ export function TimecodeTab({ cue, onSave }: Props) {
       {/* LTC Output Patch */}
       {!isMtc && (
         <div style={fieldStyle}>
-          <div style={labelStyle}>Output Patch (LTC audio line)</div>
+          <div style={{ ...labelStyle, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span>Output Patch (LTC audio line)</span>
+            {isMultiPatch && (
+              <span style={{ color: "var(--wc-accent)", fontWeight: 500 }}>
+                (applies to {patchTargets.length} cues)
+              </span>
+            )}
+          </div>
           <Select
             style={selectStyle}
-            value={cue.output_patch_id ?? ""}
-            onChange={(e) => onSave({ output_patch_id: e.target.value || null })}
+            value={isMultiPatch && patchSummary.kind === "mixed" ? MIXED_PATCH_VALUE : (cue.output_patch_id ?? "")}
+            onChange={(e) => {
+              if (e.target.value === MIXED_PATCH_VALUE) return;
+              onSave({ output_patch_id: e.target.value || null });
+            }}
           >
+            {isMultiPatch && patchSummary.kind === "mixed" && (
+              <option value={MIXED_PATCH_VALUE} disabled>Mixed ({patchTargets.length} cues)</option>
+            )}
             <option value="">— default —</option>
             {outputPatches.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>

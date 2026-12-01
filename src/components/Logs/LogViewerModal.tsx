@@ -4,9 +4,9 @@ import { getRecentLogs, clearLogs, openLogsFolder } from "../../lib/commands";
 import type { LogLine } from "../../lib/types";
 
 const LEVEL_COLOR: Record<string, string> = {
-  ERROR: "#ef4444",
-  WARN: "#fbbf24",
-  INFO: "#86efac",
+  ERROR: "var(--wc-status-danger)",
+  WARN: "var(--wc-status-warning)",
+  INFO: "var(--wc-cue-green-soft)",
   DEBUG: "var(--wc-text-muted)",
   TRACE: "var(--wc-text-faint)",
 };
@@ -58,7 +58,7 @@ export function LogViewerModal({ onClose }: { onClose: () => void }) {
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)",
+        background: "var(--wc-backdrop)",
         display: "flex", alignItems: "center", justifyContent: "center",
       }}
       onClick={onClose}
@@ -69,7 +69,7 @@ export function LogViewerModal({ onClose }: { onClose: () => void }) {
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 12, padding: "18px 20px", width: 820, height: "78vh",
           display: "flex", flexDirection: "column",
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
@@ -98,7 +98,7 @@ export function LogViewerModal({ onClose }: { onClose: () => void }) {
         <div
           ref={scrollRef}
           style={{
-            flex: 1, overflowY: "auto", background: "rgba(0,0,0,0.25)",
+            flex: 1, overflowY: "auto", background: "var(--wc-surface-subtle)",
             border: "1px solid var(--wc-border)", borderRadius: 6, padding: "8px 10px",
             fontFamily: "monospace", fontSize: 11.5, lineHeight: 1.5,
           }}

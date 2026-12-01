@@ -4,7 +4,8 @@
 import { Field, Grid2, MiniField, Section, ToggleRow, inputStyle } from "./Field";
 import { ColorPicker } from "./ColorPicker";
 import { MediaThumbnail } from "./MediaThumbnail";
-import type { AudioCueData } from "../../lib/types";
+import type { AudioCueData, CueColor, CueType } from "../../lib/types";
+import { DEFAULT_CUE_COLOR_BY_TYPE } from "../../lib/cueColors";
 import { Select } from "../common/Select";
 
 export function BasicsTab({
@@ -46,7 +47,11 @@ export function BasicsTab({
           </MiniField>
           <MiniField label="Color">
             <div style={{ paddingTop: 3 }}>
-              <ColorPicker value={cue.color} onChange={(c) => onSave({ color: c })} />
+              <ColorPicker
+                value={cue.color}
+                defaultColor={DEFAULT_CUE_COLOR_BY_TYPE[cue.cue_type as CueType] as CueColor}
+                onChange={(c) => onSave({ color: c })}
+              />
             </div>
           </MiniField>
         </Grid2>

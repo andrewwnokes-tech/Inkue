@@ -192,22 +192,58 @@ fn progress_values(
     }
 }
 
+/// Tuple fields: `(cue_id, elapsed_ms, action_elapsed_ms, remaining_ms, media_pos_ms)`.
+type CueTimeSnapshot = (CueId, u64, u64, Option<u64>, Option<u64>);
+
 /// Collect `cue-time-update` snapshots recursively, including children of
 /// running Group cues.
 fn collect_time_snapshots(
     cues: &[Box<dyn crate::cue::traits::Cue>],
     audio_engine: &Arc<AudioEngine>,
     output_engine: &Arc<OutputEngine>,
-) -> Vec<(CueId, u64, u64, Option<u64>)> {
+) -> Vec<CueTimeSnapshot> {
     let mut result = Vec::new();
     for cue in cues {
         if cue.state() == CueState::Running || cue.state() == CueState::Paused {
-            let action_elapsed = media_elapsed_ms(cue.as_ref(), audio_engine, output_engine);
+            let (action_elapsed, remaining, media_pos_ms) = if !cue.is_visual() {
+                if let Some(vid) = cue.playing_voice_id() {
+                    if cue.uses_sliced_playback() {
+                        let pos = audio_engine.voice_position_ms(vid);
+                        let el = pos.unwrap_or_else(|| cue.action_elapsed().as_millis() as u64);
+                        let rem = cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(el));
+                        (el, rem, pos)
+                    } else if audio_engine.callback_count() > 0 {
+                        if let Some(snap) = audio_engine.voice_timing(vid) {
+                            let rem = snap.remaining_ms.or(Some(snap.pass_remaining_ms));
+                            (snap.clip_elapsed_ms, rem, Some(snap.media_pos_ms))
+                        } else {
+                            let el = cue.action_elapsed().as_millis() as u64;
+                            let rem = cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(el));
+                            (el, rem, None)
+                        }
+                    } else {
+                        let el = cue.action_elapsed().as_millis() as u64;
+                        let rem = cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(el));
+                        let pos = audio_engine.voice_position_ms(vid);
+                        (el, rem, pos)
+                    }
+                } else {
+                    let el = media_elapsed_ms(cue.as_ref(), audio_engine, output_engine);
+                    let rem = cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(el));
+                    (el, rem, None)
+                }
+            } else {
+                let pos = cue.playing_voice_id().and_then(|v| output_engine.voice_position_ms(v));
+                let el = media_elapsed_ms(cue.as_ref(), audio_engine, output_engine);
+                let rem = cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(el));
+                (el, rem, pos)
+            };
             result.push((
                 cue.id(),
                 cue.elapsed().as_millis() as u64,
                 action_elapsed,
-                cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(action_elapsed)),
+                remaining,
+                media_pos_ms,
             ));
         }
         if let Some(children) = cue.child_cues() {
@@ -564,7 +600,7 @@ fn tick(
 
     // Aggregate results across all lists for event emission.
     let mut all_newly_completed: Vec<(CueId, ContinueMode, Duration)> = Vec::new();
-    let mut all_time_snapshots:  Vec<(CueId, u64, u64, Option<u64>)>  = Vec::new();
+    let mut all_time_snapshots:  Vec<CueTimeSnapshot> = Vec::new();
     let mut all_go_triggered:    Vec<CueId>                            = Vec::new();
     let mut all_crossfade_started: Vec<CueId>                          = Vec::new();
     let mut all_go_stopped:      Vec<CueId>                            = Vec::new();
@@ -663,7 +699,15 @@ fn tick(
                     .playing_voice_id()
                     .map(|vid| completed_voice_ids.contains(&vid))
                     .unwrap_or(false);
-                let time_done = cue.duration().map(|d| cue.action_elapsed() >= d).unwrap_or(false);
+                // When an AudioCue has a live voice in an active AudioEngine,
+                // completion is authoritative from the RT callback (`voice_done`)
+                // so seeking backward or live-trimming never kills a playing voice
+                // early based on initial wall-clock `action_started_at`.
+                let has_live_audio_voice = !cue.is_visual()
+                    && cue.playing_voice_id().is_some()
+                    && audio_engine.callback_count() > 0;
+                let time_done = !has_live_audio_voice
+                    && cue.duration().map(|d| cue.action_elapsed() >= d).unwrap_or(false);
                 let group_done = cue.is_complete();
                 if voice_done || time_done || group_done {
                     let id = cue.id();
@@ -945,7 +989,7 @@ fn tick(
         let _ = handle.emit("playhead-moved", serde_json::json!({ "cue_id": new_ph }));
     }
 
-    for (cue_id, elapsed_ms, action_elapsed_ms, remaining_ms) in &time_snapshots {
+    for (cue_id, elapsed_ms, action_elapsed_ms, remaining_ms, media_pos_ms) in &time_snapshots {
         let _ = handle.emit(
             "cue-time-update",
             serde_json::json!({
@@ -953,6 +997,7 @@ fn tick(
                 "elapsed_ms": elapsed_ms,
                 "action_elapsed_ms": action_elapsed_ms,
                 "remaining_ms": remaining_ms,
+                "media_pos_ms": media_pos_ms,
             }),
         );
     }
@@ -1113,7 +1158,7 @@ fn collect_running(
             let progress = progress_values(
                 elapsed,
                 cue.duration().map(|d| d.as_millis() as u64),
-                cue.file_duration().map(|d| d.as_millis() as u64),
+                cue.clip_duration().map(|d| d.as_millis() as u64),
             );
             out.push((
                 cue.id(),

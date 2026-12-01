@@ -13,7 +13,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { CueRow } from "./CueRow";
 import { CueContextMenu, type CueContextMenuState } from "./CueContextMenu";
-import { basenameNoExt, cueTypeForPath, isMediaPath, setFileForCue } from "./cueCatalog";
+import { OutputPatchPopover } from "./OutputPatchPopover";
+import { basenameNoExt, cueTypeForPath, isMediaPath, setFileForCue, type MediaCueType } from "./cueCatalog";
 import {
   DEFAULT_COLUMNS,
   buildGridCols,
@@ -24,7 +25,13 @@ import {
   type ColumnDef,
   type ColumnId,
 } from "./columns";
-import type { CueSummary } from "../../lib/types";
+import type { CueColorStyle, CueSummary, OutputPatch } from "../../lib/types";
+import {
+  expandOutputPatchTargets,
+  summarizeSelectionPatch,
+  type SelectionPatchSummary,
+} from "../../lib/batchEdit";
+import { setSelectionOutputPatch } from "../../lib/cueOperations";
 import {
   addCue,
   moveCue,
@@ -34,6 +41,7 @@ import {
   setPlayhead,
   updateCue,
 } from "../../lib/commands";
+import { DEFAULT_CUE_COLOR_OPACITY, cueRowTextColors, cueRowTintRgba, resolveCueColorHex, useIsLightTheme } from "../../lib/cueColors";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -93,13 +101,25 @@ function ColumnMenu({
   onToggle: (id: ColumnId, visible: boolean) => void;
   onClose: () => void;
 }) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose]);
+
   const items = config.order
     .map((id) => DEFAULT_COLUMNS.find((d) => d.id === id)!)
     .filter((d) => d && !d.fixed);
 
   const menuW = 200;
-  const left = Math.min(pos.x, window.innerWidth - menuW - 8);
-  const top  = Math.min(pos.y, window.innerHeight - items.length * 30 - 50);
+  const left = Math.max(8, Math.min(pos.x, window.innerWidth - menuW - 8));
+  const top  = Math.max(8, Math.min(pos.y, window.innerHeight - items.length * 30 - 50));
 
   return (
     <>
@@ -109,7 +129,7 @@ function ColumnMenu({
           position: "fixed", left, top,
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 6, padding: "6px 0", zIndex: 9999,
-          minWidth: menuW, boxShadow: "0 4px 16px rgba(0,0,0,0.6)",
+          minWidth: menuW, boxShadow: "var(--wc-shadow-menu)",
         }}
       >
         <div style={{ padding: "2px 12px 6px", fontSize: 10, color: "var(--wc-text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
@@ -130,7 +150,7 @@ function ColumnMenu({
               onChange={(e) => onToggle(d.id, e.target.checked)}
               style={{ accentColor: "var(--wc-accent)" }}
             />
-            {d.label || d.id.replace(/_/g, " ")}
+            {d.menuLabel ?? (d.label || d.id.replace(/_/g, " "))}
           </label>
         ))}
       </div>
@@ -138,15 +158,26 @@ function ColumnMenu({
   );
 }
 
+function formatPatchSummaryLabel(
+  summary: SelectionPatchSummary,
+  patches: OutputPatch[],
+  defaultPatchId: string | null,
+): string {
+  if (summary.kind === "mixed") return "Mixed";
+  if (summary.kind === "uniform") {
+    if (summary.patchId === null) {
+      const defPatch = defaultPatchId ? patches.find((p) => p.id === defaultPatchId) : undefined;
+      return defPatch ? `Default (${defPatch.name})` : "Default";
+    }
+    const found = patches.find((p) => p.id === summary.patchId);
+    return found ? found.name : "Unknown Patch";
+  }
+  return "Default";
+}
+
 // ---------------------------------------------------------------------------
 // RowGhost — floating row card that follows the cursor during cue reorder
 // ---------------------------------------------------------------------------
-
-const ROW_GHOST_COLORS: Record<string, string> = {
-  none: "transparent", red: "#ef4444", orange: "#f97316", yellow: "#eab308",
-  green: "#22c55e", cyan: "#06b6d4", blue: "#3b82f6",
-  purple: "#a855f7", pink: "#ec4899", white: "#f1f5f9", black: "#334155",
-};
 
 const ROW_GHOST_ICONS: Record<string, string> = {
   audio: "🔊", memo: "📝", wait: "⏱", group: "📁", fade: "📉",
@@ -154,9 +185,32 @@ const ROW_GHOST_ICONS: Record<string, string> = {
   light: "💡", mic: "🎤", timecode: "🕐", text: "🔤",
 };
 
-function RowGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: number; rotation: number }) {
-  const accent = ROW_GHOST_COLORS[cue.color] ?? "transparent";
-  const hasColor = accent !== "transparent";
+function RowGhost({
+  cue,
+  x,
+  y,
+  rotation,
+  isLightTheme,
+  cueColorStyle = "full_row",
+  cueColorOpacity = DEFAULT_CUE_COLOR_OPACITY,
+}: {
+  cue: CueSummary;
+  x: number;
+  y: number;
+  rotation: number;
+  isLightTheme: boolean;
+  cueColorStyle?: CueColorStyle;
+  cueColorOpacity?: number;
+}) {
+  const accent = resolveCueColorHex(cue.color);
+  const hasColor = accent !== null;
+  const tint =
+    cueColorStyle === "full_row"
+      ? cueRowTintRgba(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity })
+      : null;
+  const textColors = tint
+    ? cueRowTextColors(cue.color, { isLight: isLightTheme, opacity: cueColorOpacity })
+    : null;
   return (
     <div
       className="wc-drag-ghost"
@@ -165,19 +219,21 @@ function RowGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: numb
         width: 320, height: 36,
         transform: `translate(-40px, -50%) rotate(${rotation.toFixed(2)}deg) scale(1.04)`,
         pointerEvents: "none", zIndex: 99999,
-        background: "var(--wc-bg-surface)",
+        backgroundColor: "var(--wc-bg-surface)",
+        backgroundImage: tint ? `linear-gradient(${tint}, ${tint})` : undefined,
         border: "1px solid var(--wc-border-strong)",
         borderRadius: 6,
         display: "flex", alignItems: "center",
         overflow: "hidden",
-        boxShadow: "0 16px 40px rgba(0,0,0,0.6), 0 4px 12px rgba(0,0,0,0.4)",
+        boxShadow: "var(--wc-shadow-modal)",
+        color: textColors?.primary ?? "var(--wc-text)",
       }}
     >
       {hasColor && (
         <div style={{ width: 4, alignSelf: "stretch", background: accent, flexShrink: 0 }} />
       )}
       <span style={{
-        fontSize: 10, color: "var(--wc-text-faint)", fontFamily: "monospace",
+        fontSize: 10, color: textColors?.secondary ?? "var(--wc-text-faint)", fontFamily: "monospace",
         padding: "0 8px", flexShrink: 0, minWidth: 36, textAlign: "right",
       }}>
         {cue.number ?? "–"}
@@ -196,19 +252,308 @@ function RowGhost({ cue, x, y, rotation }: { cue: CueSummary; x: number; y: numb
 }
 
 // ---------------------------------------------------------------------------
+// HiDPI & drag-drop helpers (exported for unit tests)
+// ---------------------------------------------------------------------------
+
+export interface DropNotice {
+  level: "warning" | "error";
+  title: string;
+  message: string;
+}
+
+export interface RectLike {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface CueListRowHit {
+  cueId: string;
+  cueIndex: number;
+  isGroup: boolean;
+  rect: RectLike;
+}
+
+export interface CueListDropTarget {
+  inBounds: boolean;
+  insertIdx: number | null;
+  assignId: string | null;
+  groupId: string | null;
+}
+
+export interface FlatCueItem {
+  cue: CueSummary;
+  depth: number;
+  parentGroupId: string | null;
+}
+
+export interface CueListDropDeps {
+  addCue: (cueType: MediaCueType, position: number) => Promise<string>;
+  setFileForCue: (cueType: MediaCueType, cueId: string, path: string) => Promise<void>;
+  updateCue: (cueId: string, properties: Record<string, unknown>) => Promise<void>;
+  addCueToGroup: (cueId: string, groupId: string, position: number) => Promise<void>;
+}
+
+const DEFAULT_CUE_LIST_DROP_DEPS: CueListDropDeps = {
+  addCue,
+  setFileForCue,
+  updateCue,
+  addCueToGroup,
+};
+
+export function getDevicePixelRatio(): number {
+  if (typeof window === "undefined") return 1;
+  const dpr = window.devicePixelRatio;
+  return typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+}
+
+export function physicalToLogical(
+  pos: { x: number; y: number },
+  dpr = getDevicePixelRatio(),
+): { x: number; y: number } {
+  const safeDpr = typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return { x: pos.x / safeDpr, y: pos.y / safeDpr };
+}
+
+export function resolveFileDragTarget(
+  physPos: { x: number; y: number },
+  containerRect: RectLike,
+  rows: CueListRowHit[],
+  flatLength: number,
+  dpr = getDevicePixelRatio(),
+): CueListDropTarget {
+  const { x: logicalX, y: logicalY } = physicalToLogical(physPos, dpr);
+  if (
+    logicalX < containerRect.left ||
+    logicalX > containerRect.right ||
+    logicalY < containerRect.top ||
+    logicalY > containerRect.bottom
+  ) {
+    return { inBounds: false, insertIdx: null, assignId: null, groupId: null };
+  }
+
+  // Cursor in the top/bottom 8 logical px of a row → insert line.
+  // Cursor in the middle of a non-group row → assign/replace that cue.
+  // Cursor in the middle of a group row → drop into the group.
+  const EDGE_PX = 8;
+  for (const row of rows) {
+    if (logicalY < row.rect.top) {
+      return { inBounds: true, insertIdx: row.cueIndex, assignId: null, groupId: null };
+    }
+    if (logicalY < row.rect.bottom) {
+      const idx = row.cueIndex;
+      if (logicalY - row.rect.top < EDGE_PX) {
+        return { inBounds: true, insertIdx: idx >= 0 ? idx : 0, assignId: null, groupId: null };
+      }
+      if (row.rect.bottom - logicalY < EDGE_PX) {
+        return {
+          inBounds: true,
+          insertIdx: idx >= 0 ? idx + 1 : flatLength,
+          assignId: null,
+          groupId: null,
+        };
+      }
+      if (row.isGroup) {
+        return { inBounds: true, insertIdx: null, assignId: null, groupId: row.cueId };
+      }
+      return { inBounds: true, insertIdx: null, assignId: row.cueId, groupId: null };
+    }
+  }
+  return { inBounds: true, insertIdx: flatLength, assignId: null, groupId: null };
+}
+
+export function resolveCueListInsertPlan(
+  flatItems: FlatCueItem[],
+  insertIdx: number,
+): { kind: "group"; groupId: string; position: number } | { kind: "top_level"; position: number } {
+  const clamped = Math.max(0, Math.min(insertIdx, flatItems.length));
+  const itemAt = clamped < flatItems.length ? flatItems[clamped] : null;
+  if (itemAt?.parentGroupId) {
+    const groupId = itemAt.parentGroupId;
+    let position = 0;
+    for (let i = 0; i < clamped; i++) {
+      if (flatItems[i].parentGroupId === groupId) position++;
+    }
+    return { kind: "group", groupId, position };
+  }
+  let position = 0;
+  for (let i = 0; i < clamped; i++) {
+    if (flatItems[i].parentGroupId === null) position++;
+  }
+  return { kind: "top_level", position };
+}
+
+function findCueRecursiveById(cues: CueSummary[], id: string): CueSummary | undefined {
+  for (const cue of cues) {
+    if (cue.id === id) return cue;
+    if (cue.children?.length) {
+      const found = findCueRecursiveById(cue.children, id);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function fileBaseName(p: string): string {
+  return p.split(/[\\/]/).pop() ?? p;
+}
+
+function summarizeFileList(paths: string[], maxNames = 3): string {
+  const names = paths.map(fileBaseName);
+  if (names.length <= maxNames) return names.join(", ");
+  return `${names.slice(0, maxNames).join(", ")}, and ${names.length - maxNames} more`;
+}
+
+export async function executeCueListFileDrop({
+  paths,
+  target,
+  cues,
+  flatItems,
+  deps = DEFAULT_CUE_LIST_DROP_DEPS,
+  onSelectCueId,
+  onRefresh,
+  onDropNotice,
+}: {
+  paths: string[];
+  target: CueListDropTarget;
+  cues: CueSummary[];
+  flatItems: FlatCueItem[];
+  deps?: CueListDropDeps;
+  onSelectCueId: (id: string) => void;
+  onRefresh: () => void | Promise<void>;
+  onDropNotice?: (notice: DropNotice) => void;
+}): Promise<void> {
+  if (!target.inBounds) return;
+
+  const mediaPaths = paths.filter(isMediaPath);
+  const rejectedPaths = paths.filter((p) => !isMediaPath(p));
+
+  if (rejectedPaths.length > 0) {
+    onDropNotice?.({
+      level: "warning",
+      title: mediaPaths.length === 0 ? "Unsupported file type" : "Some dropped files were skipped",
+      message: `Skipped unsupported file(s): ${summarizeFileList(rejectedPaths)}`,
+    });
+  }
+  if (mediaPaths.length === 0) return;
+
+  const failures: { file: string; error: string }[] = [];
+  let lastCreatedId: string | null = null;
+  let didMutate = false;
+
+  const createNewCue = async (
+    filePath: string,
+    insertPos: number,
+    targetGroupId: string | null,
+    groupChildPos: number,
+  ): Promise<boolean> => {
+    const cueType = cueTypeForPath(filePath);
+    try {
+      const newId = await deps.addCue(cueType, insertPos);
+      didMutate = true;
+      await deps.setFileForCue(cueType, newId, filePath);
+      await deps.updateCue(newId, { name: basenameNoExt(filePath) });
+      if (targetGroupId !== null) {
+        await deps.addCueToGroup(newId, targetGroupId, groupChildPos);
+      }
+      lastCreatedId = newId;
+      return true;
+    } catch (err) {
+      failures.push({ file: fileBaseName(filePath), error: String(err) });
+      return false;
+    }
+  };
+
+  if (target.groupId) {
+    for (const p of mediaPaths) {
+      await createNewCue(p, -1, target.groupId, -1);
+    }
+  } else if (target.insertIdx !== null) {
+    const plan = resolveCueListInsertPlan(flatItems, target.insertIdx);
+    if (plan.kind === "group") {
+      let childPos = plan.position;
+      for (const p of mediaPaths) {
+        if (await createNewCue(p, -1, plan.groupId, childPos)) {
+          childPos++;
+        }
+      }
+    } else {
+      let topPos = plan.position;
+      for (const p of mediaPaths) {
+        if (await createNewCue(p, topPos, null, -1)) {
+          topPos++;
+        }
+      }
+    }
+  } else if (target.assignId && mediaPaths.length === 1) {
+    const p = mediaPaths[0];
+    const cueType = cueTypeForPath(p);
+    const targetCue =
+      flatItems.find((fi) => fi.cue.id === target.assignId)?.cue ??
+      findCueRecursiveById(cues, target.assignId);
+    if (targetCue?.cue_type === cueType) {
+      try {
+        await deps.setFileForCue(cueType, target.assignId, p);
+        didMutate = true;
+      } catch (err) {
+        failures.push({ file: fileBaseName(p), error: String(err) });
+      }
+    } else {
+      await createNewCue(p, -1, null, -1);
+    }
+  } else {
+    for (const p of mediaPaths) {
+      await createNewCue(p, -1, null, -1);
+    }
+  }
+
+  if (lastCreatedId) {
+    onSelectCueId(lastCreatedId);
+  }
+  if (didMutate) {
+    await onRefresh();
+  }
+  if (failures.length > 0) {
+    const details = failures
+      .slice(0, 3)
+      .map((f) => `${f.file}: ${f.error}`)
+      .join(" | ");
+    const suffix = failures.length > 3 ? ` (+${failures.length - 3} more)` : "";
+    onDropNotice?.({
+      level: "error",
+      title:
+        failures.length === 1
+          ? "Failed to import dropped file"
+          : `Failed to import ${failures.length} dropped files`,
+      message: `${details}${suffix}`,
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
 
 interface Props {
   onCueDoubleClick: (cue: CueSummary) => void;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
+  onDropNotice?: (notice: DropNotice) => void;
 }
 
-export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
+export function CueListView({ onCueDoubleClick, onRefresh, onDropNotice }: Props) {
   const {
     cues, selectedCueId, selectedCueIds, playheadCueId,
     setSelectedCueId, setSelectedCueIds, setPlayheadCueId, generalPrefs, displayPrefs,
+    outputPatches, defaultOutputPatchId, refreshOutputPatches,
   } = useWorkspaceStore();
+  const isLightTheme = useIsLightTheme();
+
+  useEffect(() => {
+    if (outputPatches.length === 0) {
+      void refreshOutputPatches();
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const rowHeight = generalPrefs.cue_row_height === "compact" ? 22
     : generalPrefs.cue_row_height === "tall" ? 32
@@ -224,8 +569,17 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
   // ---------- Column config ----------
   const [colConfig, setColConfig] = useState<ColumnConfig>(loadColumnConfig);
   const [colMenuPos, setColMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [colPickerHover, setColPickerHover] = useState(false);
   const [draggingColId, setDraggingColId] = useState<ColumnId | null>(null);
   const [hoveredResizeId, setHoveredResizeId] = useState<ColumnId | null>(null);
+
+  // ---------- Output patch popover state ----------
+  const [outputPopover, setOutputPopover] = useState<{
+    anchorRect: DOMRect;
+    targetIds: string[];
+    summary: SelectionPatchSummary;
+    headerLabel: string;
+  } | null>(null);
 
   // ---------- Group expand/collapse ----------
   const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(new Set());
@@ -302,9 +656,11 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     insertIdx: number | null;
   } | null>(null);
 
-  // Keep a fresh ref to onRefresh so the stale useEffect closure can call it.
+  // Keep fresh refs so stale useEffect closures read current callbacks.
   const onRefreshRef = useRef(onRefresh);
   useEffect(() => { onRefreshRef.current = onRefresh; }, [onRefresh]);
+  const onDropNoticeRef = useRef(onDropNotice);
+  useEffect(() => { onDropNoticeRef.current = onDropNotice; }, [onDropNotice]);
 
   // Tracks an in-progress cue drag entirely in a ref (no re-render on every
   // pixel moved). dropIdx is mirrored here so the mouseup closure can read it.
@@ -743,62 +1099,53 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     let unlisten: (() => void) | undefined;
 
     (async () => {
-      // Cursor in the top/bottom 8 logical px of a row → insert line.
-      // Cursor in the middle of a non-group row → assign/replace that cue.
-      // Cursor in the middle of a top-level group row → drop into the group.
-      const EDGE_PX = 8;
-      function resolveFileDragMode(_physX: number, physY: number): {
-        insertIdx: number | null;
-        assignId: string | null;
-        groupId: string | null;
-      } {
+      function resolveFileDragMode(physX: number, physY: number): CueListDropTarget {
         const rowsEl = rowsScrollRef.current;
-        if (!rowsEl) return { insertIdx: flatItemsRef.current.length, assignId: null, groupId: null };
-
-        // Get the container's bounding rect to convert screen coords to container-relative
-        const containerRect = rowsEl.getBoundingClientRect();
-        // Tauri gives screen-relative coords; convert to container-relative by subtracting container's top
-        const containerRelativeY = physY - containerRect.top + rowsEl.scrollTop;
-
-        const rowEls = Array.from(rowsEl.querySelectorAll("[data-cue-id]")) as HTMLElement[];
-        for (const el of rowEls) {
-          const rect = el.getBoundingClientRect();
-          // Convert row's screen-relative rect to container-relative by subtracting container's top
-          const rowTopRelative = rect.top - containerRect.top + rowsEl.scrollTop;
-          const rowBottomRelative = rect.bottom - containerRect.top + rowsEl.scrollTop;
-
-          if (containerRelativeY < rowTopRelative) {
-            return { insertIdx: Number(el.dataset.cueIndex ?? 0), assignId: null, groupId: null };
-          }
-          if (containerRelativeY < rowBottomRelative) {
-            const idx = Number(el.dataset.cueIndex ?? -1);
-            const id  = el.dataset.cueId ?? null;
-            if (containerRelativeY - rowTopRelative < EDGE_PX) {
-              return { insertIdx: idx >= 0 ? idx : 0, assignId: null, groupId: null };
-            }
-            if (rowBottomRelative - containerRelativeY < EDGE_PX) {
-              return { insertIdx: idx >= 0 ? idx + 1 : flatItemsRef.current.length, assignId: null, groupId: null };
-            }
-            // Middle of row — group vs normal cue.
-            if (el.dataset.isGroup === "true") {
-              return { insertIdx: null, assignId: null, groupId: id };
-            }
-            return { insertIdx: null, assignId: id, groupId: null };
-          }
+        if (!rowsEl) {
+          return {
+            inBounds: true,
+            insertIdx: flatItemsRef.current.length,
+            assignId: null,
+            groupId: null,
+          };
         }
-        return { insertIdx: flatItemsRef.current.length, assignId: null, groupId: null };
+
+        const containerRect = rowsEl.getBoundingClientRect();
+        const rowEls = Array.from(rowsEl.querySelectorAll("[data-cue-id]")) as HTMLElement[];
+        const rows: CueListRowHit[] = rowEls.map((el) => ({
+          cueId: el.dataset.cueId ?? "",
+          cueIndex: Number(el.dataset.cueIndex ?? 0),
+          isGroup: el.dataset.isGroup === "true",
+          rect: el.getBoundingClientRect(),
+        }));
+
+        return resolveFileDragTarget(
+          { x: physX, y: physY },
+          containerRect,
+          rows,
+          flatItemsRef.current.length,
+        );
       }
 
       const fn_ = await getCurrentWindow().onDragDropEvent(async (event) => {
         const { type } = event.payload;
         if (type === "enter" || type === "over") {
-          setIsDragging(true);
           const pos = event.payload.position;
           if (pos) {
-            const { insertIdx, assignId, groupId } = resolveFileDragMode(pos.x, pos.y);
-            setFileDragInsertIdx(insertIdx);
-            setDragOverCueId(assignId);
-            setDragOverGroupId(groupId);
+            const target = resolveFileDragMode(pos.x, pos.y);
+            if (!target.inBounds) {
+              setIsDragging(false);
+              setFileDragInsertIdx(null);
+              setDragOverCueId(null);
+              setDragOverGroupId(null);
+            } else {
+              setIsDragging(true);
+              setFileDragInsertIdx(target.insertIdx);
+              setDragOverCueId(target.assignId);
+              setDragOverGroupId(target.groupId);
+            }
+          } else {
+            setIsDragging(true);
           }
         } else if (type === "leave") {
           setIsDragging(false);
@@ -812,45 +1159,19 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
           setFileDragInsertIdx(null);
           const paths: string[] = (event.payload as { paths?: string[] }).paths ?? [];
           const pos = event.payload.position;
-          const mediaPaths = paths.filter(isMediaPath);
-          if (mediaPaths.length === 0) return;
-
-          const { insertIdx, assignId, groupId } = pos
+          const target: CueListDropTarget = pos
             ? resolveFileDragMode(pos.x, pos.y)
-            : { insertIdx: null, assignId: null, groupId: null };
+            : { inBounds: true, insertIdx: null, assignId: null, groupId: null };
 
-          if (groupId) {
-            // Drop into group: create cue(s) then move into the group.
-            for (const p of mediaPaths) {
-              const cueType = cueTypeForPath(p);
-              const newId = await addCue(cueType, -1).catch(() => null);
-              if (newId) {
-                await setFileForCue(cueType, newId, p).catch(console.error);
-                await updateCue(newId, { name: basenameNoExt(p) }).catch(console.error);
-                await addCueToGroup(newId, groupId, -1).catch(console.error);
-                setSelectedCueId(newId);
-              }
-            }
-            await onRefresh();
-          } else if (insertIdx !== null) {
-            // Insert mode: create new cue(s) at the target position.
-            let at = insertIdx;
-            for (const p of mediaPaths) {
-              const cueType = cueTypeForPath(p);
-              const newId = await addCue(cueType, at).catch(() => null);
-              if (newId) {
-                await setFileForCue(cueType, newId, p).catch(console.error);
-                await updateCue(newId, { name: basenameNoExt(p) }).catch(console.error);
-                setSelectedCueId(newId);
-                at++;
-              }
-            }
-            await onRefresh();
-          } else if (mediaPaths.length === 1) {
-            await handleFileDrop(mediaPaths[0], assignId);
-          } else {
-            for (const p of mediaPaths) await handleFileDrop(p, null);
-          }
+          await executeCueListFileDrop({
+            paths,
+            target,
+            cues: cuesRef.current,
+            flatItems: flatItemsRef.current,
+            onSelectCueId: setSelectedCueId,
+            onRefresh: () => onRefreshRef.current(),
+            onDropNotice: (notice) => onDropNoticeRef.current?.(notice),
+          });
         }
       });
       if (cancelled) fn_(); else unlisten = fn_;
@@ -859,36 +1180,9 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     return () => { cancelled = true; unlisten?.(); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function handleFileDrop(filePath: string, targetCueId: string | null) {
-    const cueType = cueTypeForPath(filePath);
-    if (targetCueId) {
-      // Assign to an existing cue only if the file type matches the cue type.
-      const targetCue = cuesRef.current.find((c) => c.id === targetCueId);
-      if (targetCue?.cue_type === cueType) {
-        await setFileForCue(cueType, targetCueId, filePath).catch(console.error);
-      } else {
-        // Type mismatch — insert a new cue at the end instead.
-        const newId = await addCue(cueType, -1).catch(() => null);
-        if (newId) {
-          await setFileForCue(cueType, newId, filePath).catch(console.error);
-          await updateCue(newId, { name: basenameNoExt(filePath) }).catch(console.error);
-          setSelectedCueId(newId);
-        }
-      }
-    } else {
-      const newId = await addCue(cueType, -1).catch(() => null);
-      if (newId) {
-        await setFileForCue(cueType, newId, filePath).catch(console.error);
-        await updateCue(newId, { name: basenameNoExt(filePath) }).catch(console.error);
-        setSelectedCueId(newId);
-      }
-    }
-    await onRefresh();
-  }
-
-  // ---------- Keyboard navigation ----------  // ---------- Keyboard navigation ----------
+  // ---------- Keyboard navigation ----------
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (cues.length === 0) return;
+    if (flatItems.length === 0) return;
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
 
     e.preventDefault();
@@ -897,21 +1191,22 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     // Shift+Arrow continuation), otherwise fall back to selectedCueId.
     const endId = selectionEndRef.current ?? selectedCueId;
     if (!endId) return;
-    const endIdx = cues.findIndex((c) => c.id === endId);
+    const endIdx = flatItems.findIndex((fi) => fi.cue.id === endId);
     if (endIdx < 0) return;
     const nextIdx = e.key === "ArrowDown" ? endIdx + 1 : endIdx - 1;
-    if (nextIdx < 0 || nextIdx >= cues.length) return;
-    const nextId = cues[nextIdx].id;
+    if (nextIdx < 0 || nextIdx >= flatItems.length) return;
+    const nextId = flatItems[nextIdx].cue.id;
 
     if (e.shiftKey) {
-      // Extend / shrink the range from anchor to the new end.
+      // Extend / shrink the range from anchor to the new end across flatItems
+      // so Shift+Arrow works inside expanded groups as well as top-level cues.
       const anchorId = anchorCueIdRef.current ?? endId;
-      const anchorIdx = cues.findIndex((c) => c.id === anchorId);
+      const anchorIdx = flatItems.findIndex((fi) => fi.cue.id === anchorId);
       const effAnchor = anchorIdx >= 0 ? anchorIdx : endIdx;
       const [lo, hi] = effAnchor <= nextIdx
         ? [effAnchor, nextIdx]
         : [nextIdx, effAnchor];
-      setSelectedCueIds(cues.slice(lo, hi + 1).map((c) => c.id));
+      setSelectedCueIds(flatItems.slice(lo, hi + 1).map((fi) => fi.cue.id));
       selectionEndRef.current = nextId;
     } else {
       // Plain arrow: single-select, update both anchor and end.
@@ -921,6 +1216,25 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
       selectionEndRef.current = nextId;
     }
   }
+
+  // ---------- Selection Output Patch summary (drives batch bar) ----------
+  const patchTargets = useMemo(
+    () => expandOutputPatchTargets(selectedCueIds, cues),
+    [selectedCueIds, cues],
+  );
+  const patchSummary = useMemo(
+    () => summarizeSelectionPatch(patchTargets, defaultOutputPatchId),
+    [patchTargets, defaultOutputPatchId],
+  );
+  const singleSelectedCue = useMemo(() => {
+    if (selectedCueIds.length !== 1) return null;
+    return findCueRecursiveById(cues, selectedCueIds[0]) ?? null;
+  }, [selectedCueIds, cues]);
+  const showBatchBar =
+    selectedCueIds.length > 1 ||
+    (selectedCueIds.length === 1 &&
+      singleSelectedCue?.cue_type === "group" &&
+      patchTargets.length > 0);
 
   // ---------------------------------------------------------------------------
   // Render
@@ -933,7 +1247,10 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     display: "grid",
     gridTemplateColumns: gridCols,
     gap: "0 8px",
-    padding: "0 8px",
+    // Extra right padding reserves space for the pinned 28 px column-picker
+    // button in the header so the rightmost column never sits underneath it
+    // (keeping header + rows pixel-aligned and drag-reorder unobstructed).
+    padding: "0 36px 0 8px",
     // min-width: max-content ensures pixel-based columns never get squeezed when
     // the container is narrower than the total column width. The scroll containers
     // handle the overflow.
@@ -947,6 +1264,7 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
   // flatItemsRef is already defined above (kept in sync via useEffect).
   const selectedCueSetRef = useRef(selectedCueSet); selectedCueSetRef.current = selectedCueSet;
   const selectedCueIdsRef = useRef(selectedCueIds); selectedCueIdsRef.current = selectedCueIds;
+  const defaultOutputPatchIdRef = useRef(defaultOutputPatchId); defaultOutputPatchIdRef.current = defaultOutputPatchId;
   const startCueDragRef = useRef(startCueDrag);  startCueDragRef.current = startCueDrag;
   const toggleGroupExpandRef = useRef(toggleGroupExpand); toggleGroupExpandRef.current = toggleGroupExpand;
   const onCueDoubleClickRef = useRef(onCueDoubleClick); onCueDoubleClickRef.current = onCueDoubleClick;
@@ -958,10 +1276,28 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
   );
   const handleRowDoubleClick = useCallback((cue: CueSummary) => onCueDoubleClickRef.current(cue), []);
   const handleRowRefresh = useCallback(() => onRefreshRef.current(), []);
+  const handleOpenOutputPopover = useCallback((cue: CueSummary, anchorRect: DOMRect) => {
+    setContextMenu(null);
+    setColMenuPos(null);
+    const selIds = selectedCueIdsRef.current;
+    const inMultiSelection = selectedCueSetRef.current.has(cue.id) && selIds.length > 1;
+    const targetIds = inMultiSelection ? selIds : [cue.id];
+    const targets = expandOutputPatchTargets(targetIds, cuesRef.current);
+    if (targets.length === 0) return;
+    const summary = summarizeSelectionPatch(targets, defaultOutputPatchIdRef.current);
+    const headerLabel =
+      targets.length > 1
+        ? `Output Patch — ${targets.length} audio cues`
+        : cue.cue_type === "group"
+          ? "Output Patch — 1 audio cue"
+          : "Output Patch";
+    setOutputPopover({ anchorRect, targetIds, summary, headerLabel });
+  }, []);
   const handleRowContextMenu = useCallback(
     (id: string, parentGroupId: string | null, e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      setOutputPopover(null);
       let targetIds = selectedCueIdsRef.current;
       if (!selectedCueSetRef.current.has(id)) {
         targetIds = [id];
@@ -978,13 +1314,21 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
     (id: string, index: number, parentGroupId: string | null, e: React.MouseEvent) => {
       if (justDroppedRef.current) return;
       setContextMenu(null);
+      setOutputPopover(null);
       const items = flatItemsRef.current;
       if (e.shiftKey && anchorCueIdRef.current) {
         const anchorIdx = items.findIndex((fi) => fi.cue.id === anchorCueIdRef.current);
-        const [lo, hi] = anchorIdx <= index ? [anchorIdx, index] : [index, anchorIdx];
-        setSelectedCueIds(items.slice(lo, hi + 1).map((fi) => fi.cue.id));
-        selectionEndRef.current = id;
-      } else if (e.ctrlKey) {
+        if (anchorIdx >= 0) {
+          const [lo, hi] = anchorIdx <= index ? [anchorIdx, index] : [index, anchorIdx];
+          setSelectedCueIds(items.slice(lo, hi + 1).map((fi) => fi.cue.id));
+          selectionEndRef.current = id;
+        } else {
+          setSelectedCueId(id);
+          setSelectedCueIds([id]);
+          anchorCueIdRef.current = id;
+          selectionEndRef.current = id;
+        }
+      } else if (e.ctrlKey || e.metaKey) {
         const selIds = selectedCueIdsRef.current;
         const next = selectedCueSetRef.current.has(id)
           ? selIds.filter((x) => x !== id)
@@ -1029,96 +1373,253 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => e.preventDefault()}
     >
+      {/* ── Multi-select / Group batch Output Patch bar ──────────────────── */}
+      {showBatchBar && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            minHeight: 30,
+            padding: "3px 10px",
+            flexShrink: 0,
+            background: "var(--wc-bg-surface)",
+            borderBottom: "1px solid var(--wc-border-strong)",
+            fontSize: 12,
+            color: "var(--wc-text)",
+            userSelect: "none",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
+            {selectedCueIds.length === 1 && singleSelectedCue?.cue_type === "group" ? (
+              <>
+                <span style={{ fontWeight: 600 }}>Group</span>
+                <span style={{ color: "var(--wc-text-muted)" }}>
+                  · {patchTargets.length} {patchTargets.length === 1 ? "audio cue" : "audio cues"}
+                </span>
+              </>
+            ) : (
+              <>
+                <span style={{ fontWeight: 600 }}>{selectedCueIds.length} cues selected</span>
+                {patchTargets.length > 0 && patchTargets.length !== selectedCueIds.length && (
+                  <span style={{ color: "var(--wc-text-muted)" }}>
+                    · {patchTargets.length} audio
+                  </span>
+                )}
+              </>
+            )}
+          </span>
+
+          {patchTargets.length > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setContextMenu(null);
+                setColMenuPos(null);
+                const rect = e.currentTarget.getBoundingClientRect();
+                setOutputPopover({
+                  anchorRect: rect,
+                  targetIds: selectedCueIds,
+                  summary: patchSummary,
+                  headerLabel:
+                    patchTargets.length === 1
+                      ? "Output Patch — 1 audio cue"
+                      : `Output Patch — ${patchTargets.length} audio cues`,
+                });
+              }}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                height: 22,
+                padding: "0 8px",
+                background: "var(--wc-bg-app)",
+                border: "1px solid var(--wc-border-strong)",
+                borderRadius: 4,
+                color: "var(--wc-text)",
+                fontSize: 12,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <span style={{ color: "var(--wc-text-muted)" }}>Output Patch:</span>
+              <span
+                style={{
+                  fontWeight: 500,
+                  color: patchSummary.kind === "mixed" ? "var(--wc-accent)" : "var(--wc-text)",
+                }}
+              >
+                {formatPatchSummaryLabel(patchSummary, outputPatches, defaultOutputPatchId)}
+              </span>
+              <span style={{ fontSize: 10, color: "var(--wc-text-muted)" }}>▾</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOutputPopover(null);
+              setSelectedCueId(null);
+              setSelectedCueIds([]);
+              anchorCueIdRef.current = null;
+              selectionEndRef.current = null;
+            }}
+            style={{
+              marginLeft: "auto",
+              background: "none",
+              border: "none",
+              padding: "2px 6px",
+              borderRadius: 4,
+              color: "var(--wc-text-muted)",
+              fontSize: 11,
+              cursor: "pointer",
+            }}
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
       {/* ── Column header (scrollbar hidden, scroll driven by rows) ───────── */}
       <div
-        ref={headerScrollRef}
-        className="no-scrollbar"
         style={{
-          overflowX: "scroll",
-          overflowY: "hidden",
+          position: "relative",
           flexShrink: 0,
           background: "var(--wc-bg-app)",
           borderBottom: "2px solid var(--wc-border-strong)",
         }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setContextMenu(null);
-          setColMenuPos({ x: e.clientX, y: e.clientY });
-        }}
       >
         <div
+          ref={headerScrollRef}
+          className="no-scrollbar"
           style={{
-            ...gridStyle,
-            height: 28,
-            alignItems: "center",
-            fontSize: 11,
-            color: "var(--wc-text-muted)",
-            textTransform: "uppercase",
-            letterSpacing: "0.05em",
-            userSelect: "none",
+            overflowX: "scroll",
+            overflowY: "hidden",
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setContextMenu(null);
+            setOutputPopover(null);
+            setColMenuPos({ x: e.clientX, y: e.clientY });
           }}
         >
-          {visibleDefs.map((def, i) => (
-            <div
-              key={def.id}
-              data-col-id={def.id}
-              title={def.fixed ? undefined : "Drag to reorder · Right-click for options"}
-              style={{
-                position: def.stickyRight ? "sticky" : "relative",
-                right: def.stickyRight ? 0 : undefined,
-                zIndex: def.stickyRight ? 3 : undefined,
-                background: def.stickyRight ? "var(--wc-bg-app)" : undefined,
-                boxShadow: def.stickyRight ? "-4px 0 8px rgba(0,0,0,0.18)" : undefined,
-                display: "flex",
-                alignItems: "center",
-                height: "100%",
-                minWidth: 0,
-                opacity: draggingColId === def.id ? 0.4 : 1,
-                cursor: def.fixed ? "default" : "grab",
-                transition: "opacity 0.1s",
-                borderRight: i < visibleDefs.length - 1
-                  ? `1px solid ${hoveredResizeId === def.id ? "var(--wc-text-faint)" : "var(--wc-border)"}`
-                  : undefined,
-              }}
-              onMouseDown={(e) => startColDrag(e, def)}
-            >
-              <span
+          <div
+            style={{
+              ...gridStyle,
+              height: 28,
+              alignItems: "center",
+              fontSize: 11,
+              color: "var(--wc-text-muted)",
+              textTransform: "uppercase",
+              letterSpacing: "0.05em",
+              userSelect: "none",
+            }}
+          >
+            {visibleDefs.map((def, i) => (
+              <div
+                key={def.id}
+                data-col-id={def.id}
+                title={def.fixed ? undefined : "Drag to reorder · Right-click for options"}
                 style={{
-                  flex: 1,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  paddingLeft: 5,
-                  paddingRight: 5,
-                  pointerEvents: "none",
+                  position: def.stickyRight ? "sticky" : "relative",
+                  right: def.stickyRight ? 0 : undefined,
+                  zIndex: def.stickyRight ? 3 : undefined,
+                  background: def.stickyRight ? "var(--wc-bg-app)" : undefined,
+                  boxShadow: def.stickyRight ? "-4px 0 8px rgba(0,0,0,0.18)" : undefined,
+                  display: "flex",
+                  alignItems: "center",
+                  height: "100%",
+                  minWidth: 0,
+                  opacity: draggingColId === def.id ? 0.4 : 1,
+                  cursor: def.fixed ? "default" : "grab",
+                  transition: "opacity 0.1s",
+                  borderRight: i < visibleDefs.length - 1
+                    ? `1px solid ${hoveredResizeId === def.id ? "var(--wc-text-faint)" : "var(--wc-border)"}`
+                    : undefined,
                 }}
+                onMouseDown={(e) => startColDrag(e, def)}
               >
-                {def.label}
-              </span>
-
-              {/* Resize handle — 8 px wide, centred on the right border.
-                  Invisible zone (cursor-only feedback); border colour shifts on hover. */}
-              {def.resizable && i < visibleDefs.length - 1 && (
-                <div
-                  data-resize="true"
+                <span
                   style={{
-                    position: "absolute",
-                    right: -4,
-                    top: 0,
-                    bottom: 0,
-                    width: 8,
-                    cursor: "col-resize",
-                    zIndex: 10,
+                    flex: 1,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    paddingLeft: 5,
+                    paddingRight: 5,
+                    pointerEvents: "none",
                   }}
-                  onMouseDown={(e) => startResize(e, def)}
-                  onMouseEnter={() => setHoveredResizeId(def.id)}
-                  onMouseLeave={() => setHoveredResizeId(null)}
-                />
-              )}
-            </div>
-          ))}
+                >
+                  {def.label}
+                </span>
+
+                {/* Resize handle — 8 px wide, centred on the right border.
+                    Invisible zone (cursor-only feedback); border colour shifts on hover. */}
+                {def.resizable && i < visibleDefs.length - 1 && (
+                  <div
+                    data-resize="true"
+                    style={{
+                      position: "absolute",
+                      right: -4,
+                      top: 0,
+                      bottom: 0,
+                      width: 8,
+                      cursor: "col-resize",
+                      zIndex: 10,
+                    }}
+                    onMouseDown={(e) => startResize(e, def)}
+                    onMouseEnter={() => setHoveredResizeId(def.id)}
+                    onMouseLeave={() => setHoveredResizeId(null)}
+                  />
+                )}
+              </div>
+            ))}
+          </div>
         </div>
+
+        {/* Column visibility picker trigger — pinned right, never shifts grid columns */}
+        <button
+          type="button"
+          aria-label="Configure visible columns"
+          title="Columns — toggle visible columns (or right-click any header)"
+          onMouseEnter={() => setColPickerHover(true)}
+          onMouseLeave={() => setColPickerHover(false)}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setContextMenu(null);
+            setOutputPopover(null);
+            if (colMenuPos) {
+              setColMenuPos(null);
+              return;
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            setColMenuPos({ x: rect.right - 200, y: rect.bottom + 4 });
+          }}
+          style={{
+            position: "absolute",
+            right: 0,
+            top: 0,
+            bottom: 0,
+            width: 28,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: colPickerHover || colMenuPos ? "var(--wc-bg-hover)" : "var(--wc-bg-app)",
+            border: "none",
+            borderLeft: "1px solid var(--wc-border)",
+            color: colPickerHover || colMenuPos ? "var(--wc-text)" : "var(--wc-text-muted)",
+            cursor: "pointer",
+            fontSize: 13,
+            lineHeight: 1,
+            zIndex: 5,
+          }}
+        >
+          ⊞
+        </button>
       </div>
 
       {/* ── Cue rows (scrolls both axes; drives header horizontal sync) ────── */}
@@ -1128,6 +1629,7 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
         onClick={(e) => {
           setContextMenu(null);
           setColMenuPos(null);
+          setOutputPopover(null);
           // Clear selection when clicking on empty space (not on a cue row).
           if (!(e.target as HTMLElement).closest("[data-cue-id]")) {
             setSelectedCueId(null);
@@ -1171,6 +1673,8 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
               visibleDefs={visibleDefs}
               rowHeight={rowHeight}
               cueColorStyle={displayPrefs.cue_color_style}
+              cueColorOpacity={displayPrefs.cue_color_opacity}
+              isLightTheme={isLightTheme}
               depth={depth}
               isGroup={cue.cue_type === "group"}
               isGroupExpanded={expandedGroupIds.has(cue.id)}
@@ -1192,6 +1696,7 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
               onDoubleClick={handleRowDoubleClick}
               onContextMenu={handleRowContextMenu}
               onRefresh={handleRowRefresh}
+              onOpenOutputPopover={handleOpenOutputPopover}
             />
           </Fragment>
         ))}
@@ -1216,7 +1721,7 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
           />
         )}
 
-        {isDragging && !dragOverCueId && fileDragInsertIdx === null && (
+        {isDragging && !dragOverCueId && !dragOverGroupId && fileDragInsertIdx === null && (
           <div
             style={{
               margin: "8px 16px",
@@ -1242,7 +1747,7 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
             zIndex: 2000, maxWidth: 520,
             display: "flex", alignItems: "center", gap: 12,
             background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
-            borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.5)", padding: "10px 14px",
+            borderRadius: 8, boxShadow: "var(--wc-shadow-modal)", padding: "10px 14px",
           }}
         >
           <span style={{ fontSize: 12, color: "var(--wc-text)", lineHeight: 1.5 }}>
@@ -1266,7 +1771,17 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
         const cue = cues.find(c => c.id === draggingCueId)
           ?? flatItems.find(fi => fi.cue.id === draggingCueId)?.cue;
         return cue
-          ? <RowGhost cue={cue} x={ghostState.x} y={ghostState.y} rotation={ghostState.rotation} />
+          ? (
+            <RowGhost
+              cue={cue}
+              x={ghostState.x}
+              y={ghostState.y}
+              rotation={ghostState.rotation}
+              isLightTheme={isLightTheme}
+              cueColorStyle={displayPrefs.cue_color_style}
+              cueColorOpacity={displayPrefs.cue_color_opacity}
+            />
+          )
           : null;
       })()}
 
@@ -1279,6 +1794,22 @@ export function CueListView({ onCueDoubleClick, onRefresh }: Props) {
             setColConfig((prev) => ({ ...prev, hidden: { ...prev.hidden, [id]: !visible } }))
           }
           onClose={() => setColMenuPos(null)}
+        />
+      )}
+
+      {/* ── Inline / batch Output Patch popover ──────────────────────────── */}
+      {outputPopover && (
+        <OutputPatchPopover
+          anchorRect={outputPopover.anchorRect}
+          patches={outputPatches}
+          defaultPatchId={defaultOutputPatchId}
+          summary={outputPopover.summary}
+          headerLabel={outputPopover.headerLabel}
+          onSelect={(patchId) => {
+            const targetIds = outputPopover.targetIds;
+            void setSelectionOutputPatch(targetIds, patchId, () => void onRefreshRef.current());
+          }}
+          onClose={() => setOutputPopover(null)}
         />
       )}
 

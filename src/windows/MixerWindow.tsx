@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import type { OutputPatch } from "../lib/types";
-import { getOutputPatchTable, setOutputPatchGain } from "../lib/commands";
+import { getOutputPatchTable, getPreferences, setOutputPatchGain } from "../lib/commands";
 
 const FADER_MIN = -60;
 const FADER_MAX = 12;
@@ -320,10 +320,36 @@ export function MixerWindow() {
   const [gains, setGains] = useState<Record<string, number>>({});
   const [levels, setLevels] = useState<Record<number, PatchLevel>>({});
 
-  // Follow the main window's theme (persisted by App in localStorage).
+  // Follow the main window's theme (persisted by App in localStorage and synced via Tauri events).
   useEffect(() => {
-    const theme = localStorage.getItem("wc_theme") ?? "dark";
-    document.documentElement.setAttribute("data-theme", theme);
+    const applyFromStorage = () => {
+      const theme = localStorage.getItem("wc_theme") ?? "dark";
+      document.documentElement.setAttribute("data-theme", theme);
+    };
+    const applyPreference = (prefTheme?: string) => {
+      if (!prefTheme || prefTheme === "system") {
+        const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      } else {
+        document.documentElement.setAttribute("data-theme", prefTheme);
+      }
+    };
+    applyFromStorage();
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "wc_theme" && e.newValue) {
+        document.documentElement.setAttribute("data-theme", e.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    const unlistenPrefs = listen("preferences-applied", () => {
+      void getPreferences()
+        .then((p) => applyPreference(p.display.theme))
+        .catch(() => applyFromStorage());
+    });
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      void unlistenPrefs.then((u) => u()).catch(console.error);
+    };
   }, []);
 
   const reload = useCallback(() => {

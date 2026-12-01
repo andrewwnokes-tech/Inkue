@@ -12,7 +12,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
   const checkForUpdates = useUpdateStore((s) => s.checkForUpdates);
 
   useEffect(() => {
-    void getVersion().then(setVersion).catch(() => setVersion("1.4.0"));
+    void getVersion().then(setVersion).catch(() => setVersion("1.5.0"));
   }, []);
 
   const updateStatusText = (() => {
@@ -31,7 +31,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
     <div
       style={{
         position: "fixed", inset: 0, zIndex: 99999,
-        background: "rgba(0,0,0,0.6)",
+        background: "var(--wc-backdrop)",
         display: "flex", alignItems: "center", justifyContent: "center",
       }}
       onClick={onClose}
@@ -41,7 +41,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
         style={{
           background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)",
           borderRadius: 12, padding: "28px 32px", width: 420,
-          boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+          boxShadow: "var(--wc-shadow-modal)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
@@ -92,7 +92,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
 
         <div
           style={{
-            background: "rgba(255,255,255,0.04)", border: "1px solid var(--wc-border)",
+            background: "var(--wc-surface-subtle)", border: "1px solid var(--wc-border)",
             borderRadius: 6, padding: "10px 12px", fontSize: 11,
             color: "var(--wc-text-muted)", marginBottom: 20, lineHeight: 1.6,
           }}
@@ -114,10 +114,10 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <ExternalLink
-              url="https://github.com/FonograF/Inkue"
+              url="https://github.com/andrewwnokes-tech/Inkue"
               style={{ fontSize: 12, color: "var(--wc-text-secondary)", textDecoration: "none" }}
             >
-              github.com/FonograF/Inkue
+              github.com/andrewwnokes-tech/Inkue
             </ExternalLink>
             <ExternalLink
               url="https://github.com/sponsors/FonograF"

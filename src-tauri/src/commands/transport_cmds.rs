@@ -28,7 +28,7 @@ use crate::{
 /// Note: when the caller already holds the workspace lock, the `try_lock`
 /// below fails and the context falls back to empty patch tables — fine for
 /// stop paths, which only need the engines and `stop_fade_ms`.
-pub(super) fn make_context(state: &AppState, stop_fade_ms: u32) -> CueContext {
+pub(crate) fn make_context(state: &AppState, stop_fade_ms: u32) -> CueContext {
     let (tx, _rx) = crossbeam_channel::unbounded::<CueEvent>();
     let (patches, default_patch_id, osc_patches, fixtures, groups, input_patches, audio_buffer_size) = state
         .workspace

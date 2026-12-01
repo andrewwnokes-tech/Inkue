@@ -198,7 +198,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 const panelStyle: CSSProperties = {
   position: "fixed", bottom: 104, right: 16, width: 560, maxHeight: 560,
   background: "var(--wc-bg-deepest)", border: "1px solid var(--wc-border-strong)", borderRadius: 8,
-  boxShadow: "0 8px 32px rgba(0,0,0,0.7)", zIndex: 9999,
+  boxShadow: "var(--wc-shadow-menu)", zIndex: 9999,
   display: "flex", flexDirection: "column", fontFamily: "monospace", fontSize: 12,
 };
 const headerStyle: CSSProperties = {

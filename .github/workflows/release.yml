@@ -33,8 +33,8 @@ name: Release
 #      TAURI_SIGNING_PRIVATE_KEY_PASSWORD key password (this key has none — set "")
 #    tauri-action then signs the update bundles and generates latest.json in the
 #    release automatically. The app polls
-#    https://github.com/FonograF/Inkue/releases/latest/download/latest.json —
-#    updates go live the moment the draft release is published.
+#    https://github.com/andrewwnokes-tech/Inkue/releases/latest/download/latest.json —
+#    updates go live the moment the release is published.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -42,31 +42,13 @@ on:
   push:
     tags:
       - 'v[0-9]*'
-  workflow_dispatch:   # allow manual trigger for testing (always creates a draft)
+  workflow_dispatch:   # allow manual trigger for testing
 
 permissions:
   contents: write   # required to create GitHub releases
 
 jobs:
-  # libmpv from Homebrew is single-architecture. The universal app needs both
-  # halves, so the Intel one is collected on an Intel runner and fused with the
-  # Apple Silicon one in the macOS build below (scripts/merge_universal_macos_libs.sh).
-  libmpv-macos-x86_64:
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - name: Bundle libmpv + Homebrew deps (x86_64)
-        run: |
-          brew install mpv
-          INKUE_MPV_DEST="$PWD/libmpv-x86_64" bash scripts/bundle_macos_libs.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libmpv-macos-x86_64
-          path: libmpv-x86_64
-          if-no-files-found: error
-
   build:
-    needs: libmpv-macos-x86_64
     strategy:
       fail-fast: false
       matrix:
@@ -79,16 +61,6 @@ jobs:
             # src-tauri/.cargo/config.toml, so enabling the feature here is all
             # that's needed for public builds to expose the ASIO backend.
             tauri-args: '--features asio-support'
-
-          - platform: macos-latest
-            target: universal-apple-darwin
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            tauri-args: ''
-
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rust-targets: ''
-            tauri-args: ''
 
     runs-on: ${{ matrix.platform }}
 
@@ -208,6 +180,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Inkue ${{ github.ref_name }}
-          releaseDraft: true
+          releaseDraft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: --target ${{ matrix.target }} ${{ matrix.tauri-args }}

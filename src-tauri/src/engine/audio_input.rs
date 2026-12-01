@@ -61,6 +61,43 @@ impl InputPatch {
     }
 }
 
+fn input_device_info(device: &cpal::Device) -> Option<DeviceInfo> {
+    let (channels, sample_rate) = match device.default_input_config() {
+        Ok(c) => (c.channels(), c.sample_rate()),
+        Err(e) if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable) => return None,
+        Err(_) => (2, 48_000),
+    };
+    let desc_name = device.description().ok().map(|d| d.name().to_string());
+    let id = device
+        .id()
+        .ok()
+        .map(|i| i.id().to_string())
+        .or_else(|| desc_name.clone())?;
+    let name = desc_name.unwrap_or_else(|| id.clone());
+    Some(DeviceInfo { id, name, channels, sample_rate })
+}
+
+fn enumerate_cpal_input_devices() -> Vec<DeviceInfo> {
+    let host = cpal::default_host();
+    let mut devices = Vec::new();
+    if let Ok(mut iter) = host.input_devices() {
+        loop {
+            let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iter.next()));
+            match next {
+                Ok(Some(device)) => {
+                    if let Ok(Some(info)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        input_device_info(&device)
+                    })) {
+                        devices.push(info);
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    devices
+}
+
 /// Enumerate available audio **input** devices.
 ///
 /// On Linux uses PipeWire node enumeration so the list matches what Ubuntu
@@ -70,37 +107,12 @@ impl InputPatch {
 pub fn list_input_devices() -> Vec<DeviceInfo> {
     #[cfg(target_os = "linux")]
     {
-        let host = cpal::default_host();
-        let mut fallback = Vec::new();
-        let Ok(iter) = host.input_devices() else {
-            return super::device_manager::linux_devices(true, fallback);
-        };
-        for device in iter {
-            let id = device.id().ok().map(|i| i.id().to_string()).unwrap_or_else(|| device.to_string());
-            let name = device.to_string();
-            let (channels, sample_rate) = device
-                .default_input_config()
-                .map(|c| (c.channels(), c.sample_rate()))
-                .unwrap_or((2, 48_000));
-            fallback.push(DeviceInfo { id, name, channels, sample_rate });
-        }
+        let fallback = enumerate_cpal_input_devices();
         super::device_manager::linux_devices(true, fallback)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let host = cpal::default_host();
-        let mut devices = Vec::new();
-        let Ok(iter) = host.input_devices() else { return devices };
-        for device in iter {
-            let id = device.id().ok().map(|i| i.id().to_string()).unwrap_or_else(|| device.to_string());
-            let name = device.to_string();
-            let (channels, sample_rate) = device
-                .default_input_config()
-                .map(|c| (c.channels(), c.sample_rate()))
-                .unwrap_or((2, 48_000));
-            devices.push(DeviceInfo { id, name, channels, sample_rate });
-        }
-        devices
+        enumerate_cpal_input_devices()
     }
 }
 
@@ -163,7 +175,16 @@ pub fn open_input(device_id: Option<&str>, buffer_size: u32) -> Result<(InputCap
             let all: Vec<_> = host
                 .input_devices()
                 .map_err(|e| anyhow!("Failed to enumerate input devices: {e}"))?
-                .map(|d| d.id().ok().map(|i| i.id().to_string()).unwrap_or_else(|| d.to_string()))
+                .filter_map(|d| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        d.id()
+                            .ok()
+                            .map(|i| i.id().to_string())
+                            .or_else(|| d.description().ok().map(|desc| desc.name().to_string()))
+                    }))
+                    .ok()
+                    .flatten()
+                })
                 .collect();
             log::info!("open_input: looking for '{name}' in input devices: {all:?}");
             host.input_devices()

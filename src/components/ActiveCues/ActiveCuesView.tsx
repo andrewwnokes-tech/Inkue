@@ -5,18 +5,13 @@ import { useTimingStore } from "../../stores/timingStore";
 import type { CueSummary } from "../../lib/types";
 import { stopCue } from "../../lib/commands";
 import { cueTimeline, formatClock, timelinePosition } from "../../lib/timeline";
+import { resolveCueColorHex } from "../../lib/cueColors";
 import { ActiveCueProgress } from "./ActiveCueProgress";
 
 const CUE_TYPE_ICONS: Record<string, string> = {
   audio: "🔊", memo: "📝", wait: "⏱", group: "📁",
   fade: "📉", stop: "⬛", video: "🎬", image: "🖼",
   osc: "📡", midi: "🎹", light: "💡", mic: "🎤", timecode: "🕐", text: "🔤",
-};
-
-const COLOR_SWATCHES: Record<string, string> = {
-  none: "transparent", red: "#ef4444", orange: "#f97316", yellow: "#eab308",
-  green: "#22c55e", cyan: "#06b6d4", blue: "#3b82f6",
-  purple: "#a855f7", pink: "#ec4899", white: "#f1f5f9", black: "#334155",
 };
 
 function flattenActive(cues: CueSummary[]): CueSummary[] {
@@ -31,7 +26,7 @@ function flattenActive(cues: CueSummary[]): CueSummary[] {
 function ActiveCueRow({ cue }: { cue: CueSummary }) {
   const timing = useTimingStore((s) => s.timings[cue.id]);
   const isPaused = cue.state === "paused";
-  const colorAccent = COLOR_SWATCHES[cue.color] ?? "transparent";
+  const colorAccent = resolveCueColorHex(cue.color);
 
   const timeline = cueTimeline(cue);
   const elapsed = timing?.action_elapsed_ms ?? 0;
@@ -52,7 +47,7 @@ function ActiveCueRow({ cue }: { cue: CueSummary }) {
         flexShrink: 0,
       }}
     >
-      {colorAccent !== "transparent" && (
+      {colorAccent && (
         <div style={{
           position: "absolute", left: 0, top: 0, bottom: 0, width: 4,
           background: colorAccent, pointerEvents: "none",
@@ -64,7 +59,7 @@ function ActiveCueRow({ cue }: { cue: CueSummary }) {
           timeline={timeline}
           positionMs={timelinePosition(timeline, elapsed)}
           seekable={cue.seekable}
-          color={isPaused ? "#fb923c" : "#22c55e"}
+          color={isPaused ? "var(--wc-status-paused)" : "var(--wc-status-running)"}
         />
       )}
 
@@ -85,7 +80,7 @@ function ActiveCueRow({ cue }: { cue: CueSummary }) {
       {cue.output_patch_name && (
         <span style={{
           flexShrink: 0, fontSize: 10, fontWeight: 700,
-          color: isPaused ? "#fb923c" : "#4ade80",
+          color: isPaused ? "var(--wc-status-paused)" : "var(--wc-status-running)",
           letterSpacing: "0.04em",
           maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
         }}>
@@ -95,7 +90,7 @@ function ActiveCueRow({ cue }: { cue: CueSummary }) {
 
       <span style={{
         flexShrink: 0, fontSize: 10, fontWeight: 700,
-        color: isPaused ? "#fb923c" : "#4ade80",
+        color: isPaused ? "var(--wc-status-paused)" : "var(--wc-status-running)",
         letterSpacing: "0.04em",
       }}>
         {isPaused ? "PAUSED" : "RUNNING"}

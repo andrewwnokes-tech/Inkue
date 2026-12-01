@@ -5,13 +5,27 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { AudioCueData, SliceList, VideoCueData, WaveformData } from "../../lib/types";
 import { PLAY_COUNT_INFINITE } from "../../lib/types";
-import { getCue, getVideoFilmstrip, getVideoFilmstripRange, getWaveformPeaks, previewCue, stopPreview, updateCue } from "../../lib/commands";
+import {
+  getCue,
+  getVideoFilmstrip,
+  getVideoFilmstripRange,
+  getVoicePosition,
+  getWaveformPeaks,
+  previewCue,
+  seekCue,
+  seekPreview,
+  stopPreview,
+  updateCue,
+} from "../../lib/commands";
+import { useTimingStore } from "../../stores/timingStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { SliceTimeline } from "./SliceTimeline";
-import type { TrimPainter, TrimView } from "../Inspector/TrimStrip";
+import { PLAYHEAD_COLOR, TRIM_END_COLOR, TRIM_START_COLOR, type TrimPainter, type TrimView } from "../Inspector/TrimStrip";
 
 const TIMELINE_HEIGHT = 140;
 const FILMSTRIP_TILES = 16;
 const FILMSTRIP_TILE_WIDTH = 160;
+const LOOP_INFINITE = 4294967295;
 
 type ClipCue = AudioCueData | VideoCueData;
 
@@ -45,6 +59,7 @@ export function ClipEditorDock({
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
   const [tiles, setTiles] = useState<HTMLImageElement[] | null>(null);
   const [previewVoice, setPreviewVoice] = useState<string | null>(null);
+  const [auditionPosMs, setAuditionPosMs] = useState<number | null>(null);
   /** Set on first zoom ≥ 2× — swaps in high-resolution media data. */
   const [wantDetail, setWantDetail] = useState(false);
   /** Visible window while zoomed (video: drives the range filmstrip). */
@@ -53,6 +68,8 @@ export function ClipEditorDock({
   const [rangeStrip, setRangeStrip] =
     useState<{ startMs: number; endMs: number; tiles: HTMLImageElement[] } | null>(null);
 
+  const timing = useTimingStore((s) => s.timings[cueId]);
+  const summary = useWorkspaceStore((s) => s.cues.find((c) => c.id === cueId));
   const isVideo = cue?.cue_type === "video";
 
   // Fetch the cue JSON — again whenever the inspector saved it (reloadToken).
@@ -91,6 +108,32 @@ export function ClipEditorDock({
       if (previewVoice) void stopPreview(previewVoice).catch(() => {});
     };
   }, [previewVoice, cueId]);
+
+  // Poll audition playhead position at ~25 Hz while previewing.
+  useEffect(() => {
+    if (!previewVoice) {
+      setAuditionPosMs(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setInterval(() => {
+      getVoicePosition(previewVoice)
+        .then((pos) => {
+          if (cancelled) return;
+          if (pos === null) {
+            setPreviewVoice(null);
+            setAuditionPosMs(null);
+          } else {
+            setAuditionPosMs(pos);
+          }
+        })
+        .catch(() => {});
+    }, 40);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [previewVoice]);
 
   // High-resolution swap once the operator zooms in: finer waveform bins /
   // a denser filmstrip (both cached, so this costs once per file).
@@ -277,6 +320,7 @@ export function ClipEditorDock({
     if (previewVoice) {
       await stopPreview(previewVoice).catch(() => {});
       setPreviewVoice(null);
+      setAuditionPosMs(null);
       return;
     }
     const vid = await previewCue(cueId).catch(() => null);
@@ -292,6 +336,78 @@ export function ClipEditorDock({
   }
 
   const hasVamp = slices.play_counts.some((c) => c === PLAY_COUNT_INFINITE);
+  const effStartMs = cue.start_time_ms ?? 0;
+  const effEndMs = cue.end_time_ms ?? durationMs;
+  const rate = !isVideo && (cue as AudioCueData).rate > 0 ? (cue as AudioCueData).rate : 1;
+  const singlePassSpanMs = Math.max(0, (effEndMs - effStartMs) / rate);
+
+  const liveState = summary?.state ?? cue.state ?? "standby";
+  const isCueRunning = liveState === "running" || liveState === "paused";
+  const isPlaying = Boolean(previewVoice) || liveState === "running";
+
+  const customStandbyPlayhead = !isVideo ? (cue as AudioCueData).playhead_time_ms : null;
+  let playheadMs: number = customStandbyPlayhead ?? effStartMs;
+  if (previewVoice && auditionPosMs !== null) {
+    playheadMs = auditionPosMs;
+  } else if (isCueRunning && timing) {
+    if (timing.media_pos_ms != null) {
+      playheadMs = timing.media_pos_ms;
+    } else {
+      const mediaSpan = Math.max(1, effEndMs - effStartMs);
+      playheadMs = effStartMs + ((timing.action_elapsed_ms * rate) % mediaSpan);
+    }
+  }
+  playheadMs = Math.max(effStartMs, Math.min(playheadMs, effEndMs || durationMs));
+
+  const trimmedPlayLenMs =
+    summary?.duration_ms ??
+    (cue.loop_count >= LOOP_INFINITE
+      ? singlePassSpanMs
+      : Math.max(0, (effEndMs - playheadMs) / rate) +
+        (cue.loop_count > 0 ? cue.loop_count * singlePassSpanMs : 0));
+
+  const remainingMs =
+    previewVoice && auditionPosMs !== null
+      ? Math.max(0, (effEndMs - auditionPosMs) / rate)
+      : isCueRunning && timing?.remaining_ms != null
+        ? timing.remaining_ms
+        : Math.max(0, (effEndMs - playheadMs) / rate) +
+          (cue.loop_count > 0 && cue.loop_count < LOOP_INFINITE
+            ? cue.loop_count * singlePassSpanMs
+            : 0);
+
+  const handleSeekPlayhead = (ms: number) => {
+    const clamped = Math.round(Math.max(effStartMs, Math.min(ms, effEndMs)));
+    if (previewVoice) {
+      setAuditionPosMs(clamped);
+      void seekPreview(previewVoice, clamped).catch(() => {});
+    } else if (isCueRunning) {
+      const clipOffsetMs = Math.max(0, Math.round((clamped - effStartMs) / rate));
+      void seekCue(cueId, clipOffsetMs).catch(() => {});
+    } else if (!isVideo) {
+      void save({ playhead_time_ms: clamped <= effStartMs ? null : clamped } as Partial<AudioCueData>);
+    }
+  };
+
+  const setStartAtPlayhead = () => {
+    const nextStart = Math.round(Math.max(0, Math.min(playheadMs, effEndMs - 50)));
+    void save({
+      start_time_ms: nextStart <= 0 ? null : nextStart,
+      ...(isVideo ? {} : { playhead_time_ms: null }),
+    } as Partial<ClipCue>);
+  };
+
+  const setStopAtPlayhead = () => {
+    const nextEnd = Math.round(Math.min(durationMs, Math.max(playheadMs, effStartMs + 50)));
+    void save({
+      end_time_ms: nextEnd >= durationMs ? null : nextEnd,
+    });
+  };
+
+  const isTrimmed =
+    cue.start_time_ms != null ||
+    cue.end_time_ms != null ||
+    (!isVideo && (cue as AudioCueData).playhead_time_ms != null);
 
   return (
     <div style={dockShell}>
@@ -300,10 +416,11 @@ export function ClipEditorDock({
         style={{
           display: "flex",
           alignItems: "center",
-          gap: 10,
+          gap: 8,
           padding: "6px 12px",
           borderBottom: "1px solid var(--wc-border)",
           background: "var(--wc-bg-deepest)",
+          flexWrap: "wrap",
         }}
       >
         <span style={{ fontWeight: 600, fontSize: 13 }}>
@@ -312,13 +429,67 @@ export function ClipEditorDock({
         {cue.number && (
           <span style={{ fontSize: 11, color: "var(--wc-text-muted)" }}>#{cue.number}</span>
         )}
-        <span style={{ fontSize: 11, color: "var(--wc-text-muted)" }}>
-          {durationMs > 0 ? `${(durationMs / 1000).toFixed(2)}s` : ""}
+        <span style={{ fontSize: 11, color: TRIM_START_COLOR, fontVariantNumeric: "tabular-nums" }} title="Trim Start">
+          ▶ {(effStartMs / 1000).toFixed(2)}s
         </span>
+        <span style={{ fontSize: 11, color: TRIM_END_COLOR, fontVariantNumeric: "tabular-nums" }} title="Trim Stop">
+          ■ {(effEndMs / 1000).toFixed(2)}s
+        </span>
+        <span style={{ fontSize: 11, color: "var(--wc-text-muted)", fontVariantNumeric: "tabular-nums" }}>
+          {durationMs > 0
+            ? `Len: ${(trimmedPlayLenMs / 1000).toFixed(2)}s${isTrimmed ? ` (of ${(durationMs / 1000).toFixed(2)}s)` : ""}`
+            : ""}
+        </span>
+        {durationMs > 0 && (
+          <span style={{ fontSize: 11, color: isPlaying ? PLAYHEAD_COLOR : "var(--wc-text)", fontVariantNumeric: "tabular-nums" }}>
+            ⌚ {(playheadMs / 1000).toFixed(2)}s · -{(Math.max(0, remainingMs) / 1000).toFixed(2)}s
+          </span>
+        )}
         {!isVideo && (
-          <button onClick={toggleAudition} style={headerBtn} title="Audition the cue (preview playback)">
-            {previewVoice ? "■ Stop" : "▶ Audition"}
-          </button>
+          <>
+            <button onClick={toggleAudition} style={headerBtn} title="Audition the cue (preview playback)">
+              {previewVoice ? "■ Stop" : "▶ Audition"}
+            </button>
+            <button onClick={setStartAtPlayhead} style={headerBtn} title="Set Trim Start at playhead">
+              [ Set Start
+            </button>
+            <button onClick={setStopAtPlayhead} style={headerBtn} title="Set Trim Stop at playhead">
+              Set Stop ]
+            </button>
+            <button onClick={() => handleSeekPlayhead(effStartMs)} style={headerBtn} title="Return playhead to Trim Start">
+              ⏮ To Start
+            </button>
+            <button
+              onClick={() =>
+                void save({
+                  loop_count: cue.loop_count > 0 ? 0 : LOOP_INFINITE,
+                })
+              }
+              style={{
+                ...headerBtn,
+                background: cue.loop_count > 0 ? "var(--wc-accent)" : "var(--wc-bg-surface)",
+                color: cue.loop_count > 0 ? "var(--wc-accent-fg)" : "var(--wc-text)",
+              }}
+              title="Toggle loop between Trim Start and Trim Stop"
+            >
+              🔁 Loop {cue.loop_count >= LOOP_INFINITE ? "∞" : cue.loop_count > 0 ? `×${cue.loop_count}` : "Off"}
+            </button>
+            {isTrimmed && (
+              <button
+                onClick={() =>
+                  void save({
+                    start_time_ms: null,
+                    end_time_ms: null,
+                    playhead_time_ms: null,
+                  } as Partial<AudioCueData>)
+                }
+                style={headerBtn}
+                title="Reset Trim Start, Trim Stop, and Playhead"
+              >
+                ↺ Reset
+              </button>
+            )}
+          </>
         )}
         {hasVamp && (
           <span style={{ fontSize: 11, color: "#facc15" }} title="This cue vamps — add a Devamp Cue to release it during the show.">
@@ -327,7 +498,7 @@ export function ClipEditorDock({
         )}
         <span style={{ flex: 1 }} />
         <span style={{ fontSize: 11, color: "var(--wc-text-faint)" }}>
-          Double-click: add slice · drag ▾: move · right-click: remove · badge: play count
+          Click/drag: playhead · Double-click: add slice · drag ▾: move · right-click: remove
         </span>
         <button onClick={onClose} style={headerBtn} title="Close editor">✕</button>
       </div>
@@ -349,6 +520,9 @@ export function ClipEditorDock({
             dragPreview={isVideo ? dragPreview : undefined}
             onZoomDetail={() => setWantDetail(true)}
             onViewChange={setZoomView}
+            playheadMs={playheadMs}
+            isPlaying={isPlaying}
+            onSeekPlayhead={handleSeekPlayhead}
           />
         ) : (
           <div style={{ color: "var(--wc-text-faint)", fontSize: 12, padding: 16, textAlign: "center" }}>

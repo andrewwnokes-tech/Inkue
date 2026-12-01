@@ -9,7 +9,7 @@ import type { ImportReport } from "../../lib/types";
 
 const overlay: React.CSSProperties = {
   position: "fixed", inset: 0, zIndex: 99999,
-  background: "rgba(0,0,0,0.6)", display: "flex",
+  background: "var(--wc-backdrop)", display: "flex",
   alignItems: "center", justifyContent: "center",
 };
 
@@ -23,7 +23,7 @@ const panel: React.CSSProperties = {
   maxHeight: "80vh",
   display: "flex",
   flexDirection: "column",
-  boxShadow: "0 16px 48px rgba(0,0,0,0.8)",
+  boxShadow: "var(--wc-shadow-modal)",
 };
 
 export function QlabImportDialog({
@@ -48,7 +48,7 @@ export function QlabImportDialog({
               marginLeft: 8, padding: "1px 6px", borderRadius: 4, fontSize: 10,
               letterSpacing: 0.5, verticalAlign: "middle",
               background: "rgba(251,191,36,0.16)", border: "1px solid rgba(251,191,36,0.55)",
-              color: "#fcd34d",
+              color: "var(--wc-status-warning)",
             }}
           >
             BETA
@@ -92,7 +92,7 @@ export function QlabImportDialog({
 
           {missing.length > 0 && (
             <>
-              <div style={{ fontSize: 12, color: "#fbbf24", marginBottom: 6 }}>
+              <div style={{ fontSize: 12, color: "var(--wc-status-warning)", marginBottom: 6 }}>
                 {missing.length} media file{missing.length !== 1 ? "s" : ""} could not be
                 found next to the QLab workspace. Use Check Workspace… to relink them.
               </div>
@@ -119,7 +119,7 @@ export function QlabImportDialog({
           )}
 
           {attention.length === 0 && missing.length === 0 && (
-            <div style={{ fontSize: 13, color: "#4ade80", marginBottom: 16 }}>
+            <div style={{ fontSize: 13, color: "var(--wc-status-running)", marginBottom: 16 }}>
               Everything came across cleanly.
             </div>
           )}

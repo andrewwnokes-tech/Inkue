@@ -101,11 +101,20 @@ impl DeviceManager {
 
     /// Return the default output device info, if one exists.
     pub fn default_device(&self) -> Option<&DeviceInfo> {
-        let host = cpal::default_host();
-        let default_id = host
-            .default_output_device()
-            .and_then(|d| d.id().ok().map(|i| i.id().to_string()))?;
+        let default_id = Self::default_device_id()?;
         self.cached_devices.iter().find(|d| d.id == default_id)
+    }
+
+    /// Return the OS device id of the current default output device, without
+    /// requiring `cached_devices` to be populated.
+    pub fn default_device_id() -> Option<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let host = cpal::default_host();
+            host.default_output_device()
+                .and_then(|d| d.id().ok().map(|i| i.id().to_string()))
+        }))
+        .ok()
+        .flatten()
     }
 
 }
@@ -122,23 +131,29 @@ impl Default for DeviceManager {
 pub const ENUM_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Build a [`DeviceInfo`] from a cpal output device (queries its default config).
-fn output_device_info(device: &cpal::Device) -> DeviceInfo {
+///
+/// Returns `None` if the endpoint is unavailable (`DeviceNotAvailable`) or
+/// lacks any identifiable name/id. Avoids `device.to_string()`, which can panic
+/// in `cpal`'s WASAPI backend when `OpenPropertyStore` fails.
+fn output_device_info(device: &cpal::Device) -> Option<DeviceInfo> {
+    let (channels, sample_rate) = match device.default_output_config() {
+        Ok(c) => (c.channels(), c.sample_rate()),
+        Err(e) if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable) => return None,
+        Err(_) => (2, 44_100),
+    };
+    let desc_name = device.description().ok().map(|d| d.name().to_string());
     let id = device
         .id()
         .ok()
         .map(|i| i.id().to_string())
-        .unwrap_or_else(|| device.to_string());
-    let name = device.to_string();
-    let (channels, sample_rate) = device
-        .default_output_config()
-        .map(|c| (c.channels(), c.sample_rate()))
-        .unwrap_or((2, 44100));
-    DeviceInfo {
+        .or_else(|| desc_name.clone())?;
+    let name = desc_name.unwrap_or_else(|| id.clone());
+    Some(DeviceInfo {
         id,
         name,
         channels,
         sample_rate,
-    }
+    })
 }
 
 /// Enumerate output devices directly from cpal.
@@ -149,15 +164,29 @@ fn output_device_info(device: &cpal::Device) -> DeviceInfo {
 pub fn enumerate_output_devices() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
     let mut devices = Vec::new();
-    if let Ok(iter) = host.output_devices() {
-        for device in iter {
-            devices.push(output_device_info(&device));
+    if let Ok(mut iter) = host.output_devices() {
+        loop {
+            let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iter.next()));
+            match next {
+                Ok(Some(device)) => {
+                    if let Ok(Some(info)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        output_device_info(&device)
+                    })) {
+                        devices.push(info);
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
         }
     }
     // Fall back to just the default device if full enumeration yielded nothing.
     if devices.is_empty() {
         if let Some(device) = host.default_output_device() {
-            devices.push(output_device_info(&device));
+            if let Ok(Some(info)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                output_device_info(&device)
+            })) {
+                devices.push(info);
+            }
         }
     }
     devices
@@ -358,5 +387,12 @@ mod tests {
         }]);
         assert_eq!(mgr.devices().len(), 1);
         assert_eq!(mgr.devices()[0].id, "dev-1");
+    }
+
+    #[test]
+    fn enumerate_output_devices_and_default_device_id_do_not_panic() {
+        let devices = run_bounded(ENUM_TIMEOUT, enumerate_output_devices);
+        assert!(devices.is_some(), "bounded enumeration must complete within ENUM_TIMEOUT");
+        let _ = DeviceManager::default_device_id();
     }
 }

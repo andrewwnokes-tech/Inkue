@@ -7,6 +7,7 @@ pub mod engine;
 pub mod health;
 pub mod logger;
 pub mod machine_config;
+pub mod mcp_server;
 pub mod preferences;
 pub mod qlab_import;
 pub mod recovery;
@@ -24,6 +25,7 @@ use commands::{
         set_live_level, set_live_crosspoint,
         get_media_thumbnail, get_video_filmstrip, get_video_filmstrip_range, group_cues, identify_output_screen,
         list_camera_devices, list_video_screens, move_cue, move_cues, preview_cue,
+        get_voice_position, seek_preview,
         clear_cue_numbers, renumber_cues, renumber_selected_cues,
         move_to_top_level, remove_cue, remove_cues, remove_cue_from_group,
         set_audio_file, set_group_mode, set_playlist_loop, set_image_file, set_midi_file,
@@ -34,9 +36,9 @@ use commands::{
         set_active_cue_list, set_cue_list_mode,
     },
     device_cmds::{
-        get_output_patches, list_input_devices, list_output_devices, refresh_devices,
-        open_mixer_window, remove_output_patch, set_default_output_patch, set_output_patch,
-        set_output_patch_gain,
+        assign_cue_output_route, assign_cues_output_route, get_output_patches, list_input_devices,
+        list_output_devices, open_mixer_window, refresh_devices, remove_output_patch,
+        set_default_output_patch, set_output_patch, set_output_patch_gain,
     },
     input_cmds::{add_input_patch, list_input_patches, remove_input_patch, update_input_patch},
     timecode_cmds::{
@@ -81,6 +83,7 @@ use commands::{
     undo_cmds::{can_redo, can_undo, copy_cue, paste_cue, redo, undo},
     health_cmds::{get_health_alerts, restore_audio_device},
     log_cmds::{clear_logs, get_recent_logs, open_logs_folder},
+    mcp_cmds::{get_mcp_config, set_mcp_config},
     preflight_cmds::{check_workspace, relink_media},
     recovery_cmds::{check_recovery, discard_recovery, restore_recovery},
     workspace_cmds::{
@@ -203,6 +206,21 @@ pub fn run() {
                 tc_receiver,
             );
             app.manage(app_state);
+            // Start the local HTTP API & MCP server on 127.0.0.1:<mcp_port>
+            // so external LLMs (Antigravity, Claude, Codex) can build shows live
+            // unless Showtime Lock (`mcp_enabled == false`) is engaged.
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                let emit_sink: mcp_server::McpEventSink = Arc::new(move |event, payload| {
+                    let _ = handle.emit(event, payload);
+                });
+                let mcp_ctx = mcp_server::McpContext::from_app_state(
+                    &app.state::<AppState>(),
+                    Some(emit_sink),
+                );
+                let _ = mcp_server::start(mcp_ctx);
+            }
             // Inject the machine buffer size into the runtime audio prefs so that
             // the CueContext can forward it to ensure_input_feed for Mic Cues.
             {
@@ -409,20 +427,24 @@ pub fn run() {
 
                                 match h.desired_device.clone() {
                                     Some(dev) => {
-                                        let took_over =
-                                            attempt && engine.fall_back_to_default().is_some();
-                                        if took_over {
+                                        if attempt && engine.fall_back_to_default().is_some() {
                                             last_count = engine.callback_count();
+                                            health::set(HealthAlert::new(
+                                                "audio-device",
+                                                HealthLevel::Error,
+                                                format!("Audio device \"{dev}\" lost — switched to the default device"),
+                                            ));
+                                        } else if attempt && engine.retry_output_stream() {
+                                            last_count = engine.callback_count();
+                                            ticks_since_retry = 0;
+                                            health::clear("audio-device");
+                                        } else {
+                                            health::set(HealthAlert::new(
+                                                "audio-device",
+                                                HealthLevel::Error,
+                                                format!("Audio device \"{dev}\" unavailable — no audio output"),
+                                            ));
                                         }
-                                        health::set(HealthAlert::new(
-                                            "audio-device",
-                                            HealthLevel::Error,
-                                            if took_over {
-                                                format!("Audio device \"{dev}\" lost — switched to the default device")
-                                            } else {
-                                                format!("Audio device \"{dev}\" unavailable — no audio output")
-                                            },
-                                        ));
                                     }
                                     // Nothing to fall back to: the machine has no
                                     // usable output device (silent startup, or the
@@ -443,7 +465,32 @@ pub fn run() {
                                 }
                             } else if h.in_fallback {
                                 let dev = h.desired_device.clone().unwrap_or_default();
-                                if h.desired_present {
+                                if failed {
+                                    let attempt =
+                                        ticks_since_retry == 0 || ticks_since_retry >= RETRY_EVERY_TICKS;
+                                    ticks_since_retry = if attempt { 1 } else { ticks_since_retry + 1 };
+                                    if attempt && engine.retry_output_stream() {
+                                        last_count = engine.callback_count();
+                                        ticks_since_retry = 0;
+                                        health::clear("audio-device");
+                                    } else if attempt && engine.fall_back_to_default().is_some() {
+                                        last_count = engine.callback_count();
+                                        health::set(HealthAlert::new(
+                                            "audio-device",
+                                            HealthLevel::Error,
+                                            format!(
+                                                "Audio device \"{dev}\" lost — playing on the default device"
+                                            ),
+                                        ));
+                                    } else {
+                                        health::set(HealthAlert::new(
+                                            "audio-device",
+                                            HealthLevel::Error,
+                                            format!("Audio device \"{dev}\" unavailable — no audio output"),
+                                        ));
+                                    }
+                                } else if h.desired_present {
+                                    ticks_since_retry = 0;
                                     health::set(
                                         HealthAlert::new(
                                             "audio-device",
@@ -453,6 +500,7 @@ pub fn run() {
                                         .with_action("restore_audio_device", "Switch back"),
                                     );
                                 } else {
+                                    ticks_since_retry = 0;
                                     health::set(HealthAlert::new(
                                         "audio-device",
                                         HealthLevel::Error,
@@ -466,6 +514,36 @@ pub fn run() {
                                 // for the next failure.
                                 ticks_since_retry = 0;
                                 health::clear("audio-device");
+                            }
+
+                            for aux_upd in engine.check_aux_streams() {
+                                match aux_upd {
+                                    crate::engine::audio_engine::AuxHealthUpdate::Lost {
+                                        device_id,
+                                        label,
+                                        voices_fell_back,
+                                        error,
+                                    } => {
+                                        let msg = if voices_fell_back > 0 {
+                                            format!(
+                                                "Patch audio device \"{label}\" lost — {voices_fell_back} active cue(s) switched to main output ({error})"
+                                            )
+                                        } else {
+                                            format!("Patch audio device \"{label}\" lost ({error})")
+                                        };
+                                        health::set(HealthAlert::new(
+                                            format!("aux-device:{device_id}"),
+                                            HealthLevel::Warning,
+                                            msg,
+                                        ));
+                                    }
+                                    crate::engine::audio_engine::AuxHealthUpdate::Restored {
+                                        device_id,
+                                        ..
+                                    } => {
+                                        health::clear(&format!("aux-device:{device_id}"));
+                                    }
+                                }
                             }
 
                             let seq = health::SEQ.load(Ordering::Relaxed);
@@ -534,6 +612,8 @@ pub fn run() {
             list_camera_devices,
             preview_cue,
             stop_preview,
+            get_voice_position,
+            seek_preview,
             toggle_output_window,
             get_output_window_visible,
             get_media_thumbnail,
@@ -588,6 +668,8 @@ pub fn run() {
             remove_input_patch,
             get_output_patches,
             set_output_patch,
+            assign_cue_output_route,
+            assign_cues_output_route,
             remove_output_patch,
             set_default_output_patch,
             set_output_patch_gain,
@@ -623,6 +705,9 @@ pub fn run() {
             set_cue_midi_trigger,
             learn_midi_trigger,
             clear_midi_learn,
+            // AI / MCP / Local HTTP API
+            get_mcp_config,
+            set_mcp_config,
             // Network
             list_network_interfaces,
             get_network_config,
